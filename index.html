@@ -745,10 +745,12 @@
                 <div class="bg-teal-50 rounded-xl p-4 border border-teal-200">
                     <p class="text-sm font-bold text-teal-800 mb-2">🧀 Agregados / Toppings (suman $ extra al vender)</p>
                     <div class="flex gap-2">
-                        <input type="text" id="edit-prod-topping-name" class="flex-1 border rounded-lg px-3 py-2 text-sm" placeholder="Nombre (ej: Mayonesa)">
+                        <input type="text" id="edit-prod-topping-name" class="flex-1 border rounded-lg px-3 py-2 text-sm" placeholder="Nombre (ej: Mayonesa)" oninput="renderToppingSuggestions()">
                         <input type="number" id="edit-prod-topping-price" class="w-24 border rounded-lg px-3 py-2 text-sm" placeholder="$" min="0" step="any" oninput="this.dataset.manual = this.value ? '1' : ''" onkeydown="if(event.key==='Enter'){event.preventDefault();addEditProdTopping();}">
                         <button type="button" onclick="addEditProdTopping()" class="bg-teal-500 hover:bg-teal-600 text-white px-3 py-2 rounded-lg text-sm font-bold">+</button>
                     </div>
+                    <!-- Agregados ya cargados en otros productos: un toque y se suman a este -->
+                    <div id="edit-prod-topping-suggestions" class="mt-2"></div>
                     <!-- Ingredientes del agregado (opcional): otros productos del inventario -->
                     <div class="mt-2 bg-white/60 rounded-lg p-2 border border-teal-100">
                         <p class="text-xs text-teal-700 font-bold mb-1">Ingredientes del agregado (opcional, ej: 10 g de jamón + 10 g de queso)</p>
@@ -6636,6 +6638,40 @@
             document.getElementById('topping-picker-modal').classList.add('active');
         }
 
+        // Renglones de agregados con ingredientes atados a un producto (carrito, pedido o venta)
+        function getToppingChildren(items, parent) {
+            if (!parent || !parent.lineKey) return [];
+            return (items || []).filter(i => i.toppingParentKey === parent.lineKey);
+        }
+
+        // Los hijos siguen la cantidad del producto; si el producto ya no está, se van.
+        function syncToppingChildLines(items) {
+            const parents = new Map((items || []).filter(i => i.lineKey && !i.toppingParentKey).map(i => [i.lineKey, i]));
+            const kept = (items || []).filter(i => !i.toppingParentKey || parents.has(i.toppingParentKey));
+            kept.forEach(i => { if (i.toppingParentKey) i.quantity = parents.get(i.toppingParentKey).quantity; });
+            return kept;
+        }
+
+        // Nombres de todos los agregados de un renglón (los que suman precio + los con ingredientes)
+        function itemToppingNames(item, items) {
+            return (item.toppings || []).map(t => t.name).concat(getToppingChildren(items, item).map(c => c.toppingName || String(c.name || '').replace(/^➕\s*/, '')));
+        }
+
+        // Para mostrar e imprimir: cada agregado con ingredientes se junta en el renglón de su
+        // producto (precio c/u = producto + agregados). Por dentro siguen separados (stock y costo).
+        function foldToppingItems(items) {
+            const list = items || [];
+            const parentKeys = new Set(list.filter(i => i.lineKey && !i.toppingParentKey).map(i => i.lineKey));
+            return list.filter(i => !(i.toppingParentKey && parentKeys.has(i.toppingParentKey))).map(item => {
+                const children = getToppingChildren(list, item);
+                const names = itemToppingNames(item, list);
+                if (!children.length && !names.length) return item;
+                const qty = item.quantity || 1;
+                const extra = children.reduce((s, c) => s + (c.price || 0) * (c.quantity || 0), 0) / qty;
+                return { ...item, price: (item.price || 0) + extra, name: (item.name || 'Producto') + (names.length ? ' + ' + names.join(' + ') : ''), toppingNamesFolded: names };
+            });
+        }
+
         // Preparación del agregado con ingredientes (ver syncToppingProducts), si sigue existiendo
         function getToppingLinkedProduct(t) {
             if (!t || !t.productId || !Array.isArray(t.components) || t.components.length === 0) return null;
@@ -6694,22 +6730,31 @@
             const chosenToppings = selected.filter(t => !linkedIds.has(t.id)).map(t => ({ name: t.name, price: t.price }));
             const unitPrice = (product.salePrice || 0) + chosenToppings.reduce((s, t) => s + t.price, 0);
             const qty = currentToppingQty;
-            const signature = chosenToppings.map(t => t.name).sort().join('|');
             const allNames = selected.map(t => t.name);
+            const signature = allNames.slice().sort().join('|');
             const toppingsLabel = allNames.length ? ' (' + allNames.join(', ') + ')' : '';
-            const toppingLine = ({ t, tp }) => ({ productId: tp.id, name: '➕ ' + t.name, price: t.price, quantity: qty, toppingFor: product.name });
+            // Renglón del agregado con ingredientes: va atado al del producto (toppingParentKey
+            // = lineKey del producto). Se muestra y se imprime dentro de ese renglón.
+            const attachToppingLines = (list, parent) => {
+                if (!linked.length) return;
+                if (!parent.lineKey) parent.lineKey = 'LINE-' + Date.now() + Math.random().toString(36).slice(2, 6);
+                for (const { t, tp } of linked) {
+                    const child = list.find(i => i.toppingParentKey === parent.lineKey && i.productId === tp.id);
+                    if (child) child.quantity = parent.quantity;
+                    else list.push({ productId: tp.id, name: '➕ ' + t.name, toppingName: t.name, price: t.price, quantity: parent.quantity,
+                        cost: calculateCompositeCost(tp), toppingParentKey: parent.lineKey, toppingFor: product.name });
+                }
+            };
 
             if (currentToppingDestination === 'pedido') {
-                const existing = pendingPedidoItems.find(i => i.productId === product.id && (i.toppingSignature || '') === signature);
-                if (existing) {
-                    existing.quantity += qty;
+                let parent = pendingPedidoItems.find(i => i.productId === product.id && !i.toppingParentKey && (i.toppingSignature || '') === signature);
+                if (parent) {
+                    parent.quantity += qty;
                 } else {
-                    pendingPedidoItems.push({ productId: product.id, name: product.name, price: unitPrice, quantity: qty, toppings: chosenToppings, toppingSignature: signature });
+                    parent = { productId: product.id, name: product.name, price: unitPrice, quantity: qty, toppings: chosenToppings, toppingSignature: signature };
+                    pendingPedidoItems.push(parent);
                 }
-                for (const x of linked) {
-                    const ex = pendingPedidoItems.find(i => i.productId === x.tp.id);
-                    if (ex) ex.quantity += qty; else pendingPedidoItems.push(toppingLine(x));
-                }
+                attachToppingLines(pendingPedidoItems, parent);
                 closeToppingPickerModal();
                 renderPedidoItemsList();
                 showNotification(`${product.name}${toppingsLabel} agregado al pedido`, 'success');
@@ -6727,11 +6772,12 @@
                 if (!(await ensureStockForSale(x.tp, inCart + qty))) return;
             }
 
-            const existing = appState.cart.find(i => i.productId === product.id && (i.toppingSignature || '') === signature);
-            if (existing) {
-                existing.quantity += qty;
+            let parent = appState.cart.find(i => i.productId === product.id && !i.toppingParentKey && (i.toppingSignature || '') === signature);
+
+            if (parent) {
+                parent.quantity += qty;
             } else {
-                appState.cart.push({
+                parent = {
                     productId: product.id,
                     name: product.name,
                     price: unitPrice,
@@ -6739,13 +6785,10 @@
                     quantity: qty,
                     toppings: chosenToppings,
                     toppingSignature: signature
-                });
+                };
+                appState.cart.push(parent);
             }
-            for (const x of linked) {
-                const ex = appState.cart.find(i => i.productId === x.tp.id);
-                if (ex) ex.quantity += qty;
-                else appState.cart.push({ ...toppingLine(x), cost: calculateCompositeCost(x.tp) });
-            }
+            attachToppingLines(appState.cart, parent);
             bumpMercadoPagoPollSpeed();
             closeToppingPickerModal();
             renderCart();
@@ -7386,6 +7429,7 @@
                 // producto por peso cuenta como 1 ítem (ya se ve cuánto pesa en su
                 // propia fila), no como una fracción de unidad.
                 const totalItems = appState.cart.reduce((sum, item) => {
+                    if (item.toppingParentKey) return sum;
                     const product = appState.inventory.find(p => p.id === item.productId);
                     const isWeightItem = product && product.saleByWeight && product.weightPerUnit > 0;
                     return sum + (isWeightItem ? 1 : (item.quantity || 0));
@@ -7401,7 +7445,11 @@
                     if (ticketSection) ticketSection.classList.add('hidden');
                 } else {
                     cartContainer.innerHTML = appState.cart.map((item, index) => {
-                        const price = parseFloat(item.price) || 0;
+                        // Agregado con ingredientes: se muestra dentro del renglón de su producto
+                        if (item.toppingParentKey && appState.cart.some(p => p.lineKey === item.toppingParentKey && !p.toppingParentKey)) return '';
+                        const toppingChildren = getToppingChildren(appState.cart, item);
+                        const price = (parseFloat(item.price) || 0) + toppingChildren.reduce((s, c) => s + (parseFloat(c.price) || 0), 0);
+                        const toppingNames = itemToppingNames(item, appState.cart);
                         const product = appState.inventory.find(p => p.id === item.productId);
                         const isWeight = product && product.saleByWeight && product.weightPerUnit > 0;
                         const grams = isWeight ? (item.weightGrams || (item.quantity * product.weightPerUnit)) : 0;
@@ -7497,7 +7545,7 @@
                         <div class="sale-item flex justify-between items-center p-3 rounded-lg border ${item.isSpecialPrice ? 'border-amber-300 bg-amber-50' : ''}">
                             <div class="flex-1">
                                 <p class="font-bold text-gray-800">${escapeHtml(item.name || 'Producto')}${item.isSpecialPrice ? ' <span class="text-[10px] bg-amber-200 text-amber-800 px-1.5 py-0.5 rounded-full font-bold align-middle">🏷️ Precio especial</span>' : ''}</p>
-                                ${(item.toppings && item.toppings.length) ? `<p class="text-xs text-teal-600">+ ${escapeHtml(item.toppings.map(t => t.name).join(', '))}</p>` : ''}
+                                ${toppingNames.length ? `<p class="text-xs text-teal-600">+ ${escapeHtml(toppingNames.join(', '))}</p>` : ''}
                                 <p class="text-sm text-gray-500">$${formatMoney(price)} c/u</p>
                                 <p class="text-xs ${stockColor} font-medium">${stockText}</p>
                             </div>
@@ -7841,6 +7889,10 @@
             if (delta > 0) {
                 const canSell = await ensureStockForSale(product, item.quantity + delta);
                 if (!canSell) return;
+                for (const c of getToppingChildren(appState.cart, item)) {
+                    const cp = appState.inventory.find(p => p.id === c.productId);
+                    if (cp && !(await ensureStockForSale(cp, c.quantity + delta))) return;
+                }
             }
 
             item.quantity += delta;
@@ -7848,6 +7900,7 @@
             if (item.quantity <= 0) {
                 appState.cart.splice(index, 1);
             }
+            appState.cart = syncToppingChildLines(appState.cart);
 
             renderCart();
         }
@@ -7888,13 +7941,19 @@
                 renderCart(); // vuelve a mostrar la cantidad anterior
                 return;
             }
+            for (const c of getToppingChildren(appState.cart, item)) {
+                const cp = appState.inventory.find(p => p.id === c.productId);
+                if (cp && !(await ensureStockForSale(cp, qty))) { renderCart(); return; }
+            }
             item.quantity = qty;
+            appState.cart = syncToppingChildLines(appState.cart);
 
             renderCart();
         }
 
         function removeFromCart(index) {
             appState.cart.splice(index, 1);
+            appState.cart = syncToppingChildLines(appState.cart);
             renderCart();
         }
 
@@ -8106,6 +8165,8 @@
         // línea, así que funciona bien con cualquier mezcla de productos.
         function computeSpecialPrice(cost, markupPct) {
             const pct = markupPct != null ? markupPct : 10;
+            // Al 0% (consumo interno, ej: la tía) va el costo justo, sin redondear a $100
+            if (pct === 0) return cost || 0;
             return roundTo100Up((cost || 0) * (1 + pct / 100));
         }
 
@@ -8143,7 +8204,8 @@
                     const qty = item.quantity || 0;
                     if (!(qty > 0)) return;
                     const pct = markupPct != null ? markupPct : 10;
-                    const lineTotal = roundTo100Up((item.cost || 0) * qty * (1 + pct / 100));
+                    const rawTotal = (item.cost || 0) * qty * (1 + pct / 100);
+                    const lineTotal = pct === 0 ? Math.round(rawTotal * 100) / 100 : roundTo100Up(rawTotal);
                     item.price = lineTotal / qty;
                     item.isSpecialPrice = true;
                     return;
@@ -9161,6 +9223,9 @@
         let saleInProgress = false;
 
         // ¿Ya se registró la apertura de caja para esa fecha?
+        // Fecha de la comanda olvidada que se está facturando en un día anterior (o null)
+        let pastDaySaleDate = null;
+
         function cashOpeningDone(dateStr) {
             const d = dateStr || formatDateISO(appState.activeDate || new Date());
             const rec = (appState.cashCounts || []).find(c => c.date === d);
@@ -9186,7 +9251,7 @@
             // de hoy, abrirla primero (con los saldos ACTUALES, sin esta venta) y frenar la
             // venta. Al guardar la apertura, la venta se reanuda sola. Así el saldo de
             // apertura no queda inflado con esta venta y el cierre del día cuadra.
-            if (!cashOpeningDone()) {
+            if (!pastDaySaleDate && !cashOpeningDone()) {
                 pendingSaleAfterOpening = true;
                 showNotification('Primero registrá la apertura de caja del día', 'info', 4000);
                 openCashCountModal();
@@ -9223,7 +9288,7 @@
             // Si la fecha activa no es hoy, pedir confirmación para evitar cargar ventas en otra fecha por error
             const activeDateStr = formatDateISO(appState.activeDate || new Date());
             const todayStr = formatDateISO(new Date());
-            if (activeDateStr !== todayStr) {
+            if (activeDateStr !== todayStr && activeDateStr !== pastDaySaleDate) {
                 if (!(await showConfirmModal(`⚠️ ATENCIÓN: Estás por registrar una venta en la fecha ${activeDateStr}, que NO es hoy (${todayStr}).\n\n¿Estás seguro de que querés continuar?`))) {
                     saleInProgress = false;
                     return;
@@ -10489,6 +10554,87 @@
             renderAll();
             if (document.getElementById('fiados')) renderFiados();
         }
+        // Número escrito a mano: acepta "58.024,11", "58024,11", "58024.11", "58.000" y "$ 500"
+        function parseTypedNumber(answer) {
+            const txt = String(answer == null ? '' : answer).trim().replace(/[$\s]/g, '');
+            if (!txt) return NaN;
+            return parseFloat(txt.includes(',') || /^\d{1,3}(\.\d{3})+$/.test(txt) ? txt.replace(/\./g, '').replace(',', '.') : txt);
+        }
+
+        // Devolución de parte de un consumo interno fiado (ej: se llevó 10 kg de carne y devolvió 5):
+        // vuelve el stock, baja lo que debe (a su precio) y el costo. Solo pendientes: no mueve plata.
+        async function returnInternalItemNow(saleId, index) {
+            const current = appState.sales.find(x => x.id === saleId);
+            if (!current || !isInternalConsumption(current) || !current.ownerConsumption.internal.pending) return;
+            const item = (current.ownerConsumption.items || [])[index];
+            if (!item) return;
+            const product = appState.inventory.find(p => p.id === item.productId);
+            // Por peso se pregunta en gramos (quantity = unidades de weightPerUnit gramos)
+            const gramsPer = product && product.saleByWeight && product.weightPerUnit ? product.weightPerUnit : null;
+            const had = gramsPer ? Math.round(item.quantity * gramsPer) : item.quantity;
+            const unit = gramsPer ? 'g' : 'unid.';
+            const answer = await showPromptModal('¿Cuánto devuelve de ' + item.name + '? Se llevó ' + formatMoney(had).replace(/,00$/, '') + ' ' + unit + '.\nEn ' + (gramsPer ? 'gramos (5 kg = 5000)' : 'unidades') + ':', '');
+            if (answer === null || answer === undefined || String(answer).trim() === '') return;
+            const typed = parseTypedNumber(answer);
+            if (!(typed > 0) || typed > had + 1e-9) { showNotification('Tiene que ser más de 0 y hasta ' + formatMoney(had).replace(/,00$/, '') + ' ' + unit, 'error'); return; }
+            const s = appState.sales.find(x => x.id === saleId); // el merge puede haber cambiado el objeto
+            if (!s || !isInternalConsumption(s) || !s.ownerConsumption.internal.pending) return;
+            const oc = s.ownerConsumption;
+            const it = (oc.items || [])[index];
+            if (!it || it.productId !== item.productId) return;
+            const qty = Math.min(it.quantity, gramsPer ? typed / gramsPer : typed);
+            const p = appState.inventory.find(x => x.id === it.productId);
+            if (p) restoreProductStock(p, qty, 'internal-consumption', s.id);
+            const money = Math.round((it.price || 0) * qty * 100) / 100;
+            const cost = (it.cost || 0) * qty;
+            it.quantity = Math.round((it.quantity - qty) * 1e6) / 1e6;
+            if (it.weightGrams != null) it.weightGrams = Math.max(0, Math.round(it.weightGrams - typed * (gramsPer ? 1 : 0)));
+            if (!(it.quantity > 0)) oc.items.splice(index, 1);
+            oc.internal.total = Math.max(0, Math.round((oc.internal.total - money) * 100) / 100);
+            oc.cost = Math.max(0, Math.round((oc.cost - cost) * 100) / 100);
+            if (oc.original) { // por si se vuelve a contar como venta
+                oc.original.total = Math.max(0, Math.round(((oc.original.total || 0) - money) * 100) / 100);
+                oc.original.subtotal = Math.max(0, Math.round(((oc.original.subtotal || 0) - money) * 100) / 100);
+                oc.original.profit = (oc.original.profit || 0) - (money - cost);
+            }
+            s.timestamp = Date.now();
+            saveToLocalStorage();
+            renderInternalSaleDetail(s);
+            if (document.getElementById('fiados')) renderFiados();
+            if (typeof renderInventory === 'function') renderInventory();
+            showNotification('Devolvió ' + formatMoney(typed).replace(/,00$/, '') + ' ' + unit + ' de ' + it.name + '. Ahora debe $' + formatMoney(oc.internal.total), 'success', 5000);
+        }
+        window.returnInternalItem = (saleId, index) => requireFinancesPassword(() => returnInternalItemNow(saleId, index), 'Consumo interno');
+
+        // Cambiar lo que debe un consumo interno fiado (ej: pasarlo al costo justo). Solo pendientes:
+        // todavía no entró plata, así que no mueve Caja/Cuenta. Los renglones se escalan para que sumen el total.
+        async function editInternalTotalNow(saleId, toCost) {
+            const current = appState.sales.find(x => x.id === saleId);
+            if (!current || !isInternalConsumption(current) || !current.ownerConsumption.internal.pending) return;
+            const cost = Math.round((current.ownerConsumption.cost || 0) * 100) / 100;
+            let value = cost;
+            if (!toCost) {
+                const answer = await showPromptModal('Monto que debe ' + current.ownerConsumption.internal.name + ' (costo: $' + formatMoney(cost) + '):', String(current.ownerConsumption.internal.total));
+                if (answer === null || answer === undefined) return;
+                value = parseTypedNumber(answer);
+                if (!(value >= 0)) { showNotification('Monto inválido', 'error'); return; }
+            }
+            const s = appState.sales.find(x => x.id === saleId); // el merge puede haber cambiado el objeto
+            if (!s || !isInternalConsumption(s) || !s.ownerConsumption.internal.pending) return;
+            const oc = s.ownerConsumption;
+            const old = oc.internal.total || 0;
+            value = Math.round(value * 100) / 100;
+            const factor = old > 0 ? value / old : 0;
+            (oc.items || []).forEach(i => { i.price = old > 0 ? (i.price || 0) * factor : (i.cost || 0); });
+            oc.internal.total = value;
+            s.timestamp = Date.now();
+            saveToLocalStorage();
+            renderInternalSaleDetail(s);
+            if (document.getElementById('fiados')) renderFiados();
+            showNotification('Ahora debe $' + formatMoney(value), 'success');
+        }
+        window.editInternalTotal = (saleId, toCost) => requireFinancesPassword(() => editInternalTotalNow(saleId, toCost), 'Consumo interno');
+
         // El botón pide la contraseña de Finanzas (los empleados venden con la sesión del dueño)
         window.toggleSaleInternal = (saleId) => requireFinancesPassword(() => toggleSaleInternalNow(saleId), 'Consumo interno');
 
@@ -10507,10 +10653,13 @@
                     <p class="text-xs text-gray-500">No cuenta en ventas, tickets ni ganancia. El stock bajó y la plata ${it.pending ? 'entra cuando se cobre' : 'entró a ' + (oc.target === 'bank' ? 'Cuenta' : 'Caja')}.</p>
                 </div>
                 <div class="space-y-2 mb-4">
-                    ${oc.items.map(item => `
-                        <div class="flex justify-between p-2 bg-gray-50 rounded">
+                    ${oc.items.map((item, idx) => `
+                        <div class="flex justify-between items-center gap-2 p-2 bg-gray-50 rounded">
                             <span>${escapeHtml(item.name)} x${item.quantity}</span>
-                            <span class="font-bold">$${formatMoney(item.price * item.quantity)}</span>
+                            <span class="flex items-center gap-2">
+                                <span class="font-bold">$${formatMoney(item.price * item.quantity)}</span>
+                                ${it.pending ? `<button onclick="returnInternalItem('${sale.id}', ${idx})" class="text-xs bg-orange-100 hover:bg-orange-200 text-orange-800 px-2 py-1 rounded font-bold" title="Devolvió parte o todo">↩️ Devolvió</button>` : ''}
+                            </span>
                         </div>`).join('')}
                 </div>
                 <div class="border-t pt-4 space-y-1">
@@ -10519,7 +10668,11 @@
                     <div class="flex justify-between text-sm text-gray-500"><span>Pago:</span><span>${escapeHtml(how)}</span></div>
                     ${sale.customerName ? `<div class="flex justify-between text-sm text-gray-500"><span>Cliente:</span><span>${escapeHtml(sale.customerName)}</span></div>` : ''}
                 </div>
-                <div class="flex gap-2 mt-4">
+                ${it.pending ? `<div class="flex gap-2 mt-4">
+                    ${Math.abs((it.total || 0) - (oc.cost || 0)) >= 0.01 ? `<button onclick="editInternalTotal('${sale.id}', true)" class="flex-1 bg-green-100 hover:bg-green-200 text-green-800 py-2 rounded-lg font-bold">Pasar al costo ($${formatMoney(oc.cost)})</button>` : ''}
+                    <button onclick="editInternalTotal('${sale.id}', false)" class="flex-1 bg-amber-100 hover:bg-amber-200 text-amber-800 py-2 rounded-lg font-bold">✏️ Editar monto</button>
+                </div>` : ''}
+                <div class="flex gap-2 mt-2">
                     <button onclick="toggleSaleInternal('${sale.id}')" class="flex-1 bg-indigo-100 hover:bg-indigo-200 text-indigo-800 py-2 rounded-lg font-bold">Volver a contar como venta</button>
                     <button onclick="closeSaleDetail()" class="flex-1 bg-gray-200 hover:bg-gray-300 py-2 rounded-lg font-bold">Cerrar</button>
                 </div>`;
@@ -11176,7 +11329,7 @@
             if (sale.user) lines.push({ left: 'Atendió', right: String(sale.user) });
             lines.push({ hr: true });
 
-            sale.items.forEach(item => {
+            foldToppingItems(sale.items).forEach(item => {
                 const d = printItemDetail(item);
                 lines.push({ text: item.name || 'Producto', align: 'left', bold: true });
                 lines.push({ left: '  ' + (d.byAmount ? '' : d.qtyText), right: '$' + formatMoney(d.subtotal) });
@@ -11335,7 +11488,7 @@
                     <div style="display: flex; justify-content: space-between; font-size: 11px;"><span>Ticket N°</span><span>${saleTicketNumber(sale)}</span></div>
                     ${sale.user ? `<div style="display: flex; justify-content: space-between; font-size: 11px;"><span>Atendió</span><span>${escapeHtml(String(sale.user))}</span></div>` : ''}
                     <hr>
-                    ${sale.items.map(item => { const d = printItemDetail(item); return `
+                    ${foldToppingItems(sale.items).map(item => { const d = printItemDetail(item); return `
                         <div style="margin-top: 6px; font-weight: bold;">${escapeHtml(item.name || 'Producto')}</div>
                         <div style="display: flex; justify-content: space-between;">
                             <span style="padding-left: 8px;">${d.byAmount ? '' : d.qtyText}</span>
@@ -11745,6 +11898,7 @@
 
         function removePedidoItem(index) {
             pendingPedidoItems.splice(index, 1);
+            pendingPedidoItems = syncToppingChildLines(pendingPedidoItems);
             renderPedidoItemsList();
         }
 
@@ -11760,6 +11914,7 @@
             } else {
                 item.quantity = newQty;
             }
+            pendingPedidoItems = syncToppingChildLines(pendingPedidoItems);
             renderPedidoItemsList();
         }
 
@@ -11773,6 +11928,10 @@
                 container.innerHTML = '<p class="text-center text-xs text-gray-400 py-4">Buscá productos para agregar (opcional, alcanza con las notas)</p>';
             } else {
                 container.innerHTML = pendingPedidoItems.map((item, i) => {
+                    // Agregado con ingredientes: va dentro del renglón de su producto
+                    if (item.toppingParentKey && pendingPedidoItems.some(p => p.lineKey === item.toppingParentKey && !p.toppingParentKey)) return '';
+                    const lineTotal = item.price * item.quantity + getToppingChildren(pendingPedidoItems, item).reduce((s, c) => s + c.price * c.quantity, 0);
+                    const toppingNames = itemToppingNames(item, pendingPedidoItems);
                     const isWeight = item.weightGrams != null;
                     const qtyControl = isWeight
                         ? `<span class="text-xs font-bold text-blue-600">⚖️ ${formatMoney(item.weightGrams)}g</span>`
@@ -11781,12 +11940,12 @@
                             <span class="w-6 text-center font-bold">${item.quantity}</span>
                             <button type="button" onclick="updatePedidoItemQty(${i}, 1)" class="w-7 h-7 rounded-full bg-gray-200 hover:bg-gray-300 flex items-center justify-center text-xs font-bold">+</button>
                         </div>`;
-                    const toppingsNote = (item.toppings && item.toppings.length) ? `<p class="text-[11px] text-teal-600">+ ${escapeHtml(item.toppings.map(t => t.name).join(', '))}</p>` : '';
+                    const toppingsNote = toppingNames.length ? `<p class="text-[11px] text-teal-600">+ ${escapeHtml(toppingNames.join(', '))}</p>` : '';
                     return `
                     <div class="flex justify-between items-center gap-2 bg-gray-50 rounded-lg p-2 border text-sm">
                         <span class="flex-1 font-medium text-gray-800">${escapeHtml(item.name)}${toppingsNote}</span>
                         ${qtyControl}
-                        <span class="text-xs text-gray-500 w-16 text-right">$${formatMoney(item.price * item.quantity)}</span>
+                        <span class="text-xs text-gray-500 w-16 text-right">$${formatMoney(lineTotal)}</span>
                         <button type="button" onclick="removePedidoItem(${i})" class="text-red-500 hover:text-red-700 text-xs font-bold">✕</button>
                     </div>
                 `;
@@ -11795,7 +11954,7 @@
             // Mismo criterio que el carrito de Vender: un producto por peso cuenta
             // como 1 ítem, no como la fracción de unidad que representa su cantidad
             // real (si no, daba un número con un montón de decimales sin sentido).
-            const totalItems = pendingPedidoItems.reduce((sum, i) => sum + (i.weightGrams != null ? 1 : (i.quantity || 0)), 0);
+            const totalItems = pendingPedidoItems.reduce((sum, i) => sum + (i.toppingParentKey ? 0 : (i.weightGrams != null ? 1 : (i.quantity || 0))), 0);
             if (countEl) countEl.textContent = `(${totalItems} items)`;
 
             if (pendingPedidoSpecial) applySpecialPriceToItems(pendingPedidoItems, pendingPedidoSpecial.markupPct);
@@ -12178,7 +12337,9 @@
             if (pedidoObj && pedidoObj !== live) pedidoObj.status = 'entregado';
         }
 
-        async function cargarPedidoEnVenta(id) {
+        // pastDay = { date, method }: comanda olvidada que se registra como venta de un día
+        // anterior (ver facturarPedidoEnOtroDia). Va directo, como "Finalizar y Facturar".
+        async function cargarPedidoEnVenta(id, pastDay) {
             const pedido = (appState.pedidos || []).find(p => p.id === id);
             if (!pedido) return;
             if (!pedido.items || pedido.items.length === 0) {
@@ -12196,7 +12357,7 @@
                 return;
             }
 
-            const yaPagado = pedidoPagoResuelto(pedido);
+            const yaPagado = !!pastDay || pedidoPagoResuelto(pedido);
 
             // Si todavía no se cobró, hace falta pasar por el carrito de Vender para que
             // el cajero elija el método de pago -- ahí sí hay que avisar si se pisa lo
@@ -12209,7 +12370,7 @@
             const confirmMsg = yaPagado
                 ? '¿Facturar este pedido? El pago ya está resuelto (cobrado o anotado como fiado): se va a registrar la venta directamente, sin pedir el pago de nuevo.'
                 : '¿Pasar este pedido al carrito de venta? Se va a marcar como entregado.';
-            if (!(await showConfirmModal(confirmMsg))) return;
+            if (!pastDay && !(await showConfirmModal(confirmMsg))) return;
 
             // Mientras estaba abierta la confirmación pudo facturarse por otro lado (doble clic,
             // otra ventana): volver a chequear antes de seguir.
@@ -12231,6 +12392,7 @@
                     quantity: item.quantity
                 };
                 if (item.weightGrams != null) cartItem.weightGrams = item.weightGrams;
+                ['lineKey', 'toppingParentKey', 'toppingName', 'toppingFor', 'toppings', 'toppingSignature'].forEach(k => { if (item[k] !== undefined) cartItem[k] = item[k]; });
                 return cartItem;
             });
 
@@ -12278,8 +12440,13 @@
                 const cashInput = document.getElementById('cash-received');
                 const savedCashReceived = cashInput ? cashInput.value : null;
                 const salesCountBefore = appState.sales.length;
+                const savedActiveDate = appState.activeDate;
 
                 try {
+                    if (pastDay) {
+                        pastDaySaleDate = pastDay.date;
+                        appState.activeDate = new Date(pastDay.date + 'T12:00:00');
+                    }
                     appState.cart = pedidoCartItems;
                     // El precio de la comanda ya estaba fijado al armarla -- si el
                     // cajero tiene un código de precio especial activo en SU carrito
@@ -12290,7 +12457,7 @@
 
                     // "mercadopago" (pedido online ya cobrado) se trata como "qr" para la
                     // plata: en los dos casos entra a la cuenta, no a la caja física.
-                    const method = (isDebitOrTransfer(pedido.paymentMethod) || pedido.paymentMethod === 'qr' || pedido.paymentMethod === 'fiado')
+                    const method = pastDay ? pastDay.method : (isDebitOrTransfer(pedido.paymentMethod) || pedido.paymentMethod === 'qr' || pedido.paymentMethod === 'fiado')
                         ? pedido.paymentMethod
                         : (pedido.paymentMethod === 'mercadopago' ? 'qr' : 'cash');
                     setPaymentMethod(method);
@@ -12308,6 +12475,10 @@
                     skipPostSaleCartClear = true;
                     await completeSale();
                 } finally {
+                    if (pastDay) {
+                        pastDaySaleDate = null;
+                        appState.activeDate = savedActiveDate;
+                    }
                     appState.cart = savedCart;
                     appState.cartSubtotal = savedSubtotal;
                     appState.cartDiscount = savedDiscount;
@@ -12329,6 +12500,7 @@
                 // como estaba para poder reintentarlo.
                 if (appState.sales.length > salesCountBefore) {
                     marcarPedidoEntregado(pedido.id, pedido);
+                    if (pastDay) applyPastDaySaleToClose(findSaleForPedido(pedido.id), pastDay.date);
                     saveToLocalStorage();
                 } else {
                     // No llegó a venderse -- completeSale() nunca llegó al setTimeout
@@ -12357,6 +12529,96 @@
             }
         }
 
+        // ==================== COMANDA OLVIDADA: FACTURAR EN OTRO DÍA ====================
+        // La plata de esa comanda ya estaba en la caja cuando se contó el cierre de ese día
+        // (salió como sobrante). Se registra la venta en ese día, se saca de los saldos lo
+        // que completeSale sumó (ya estaba contado) y se recalcula el cierre contra lo
+        // contado: el monto del cierre no cambia, cambia el sobrante/faltante.
+        let pastDayPedidoId = null;
+
+        function getClosedCashCount(date) {
+            return (appState.cashCounts || []).find(c => c.date === date && c.closingAmount !== null && c.closingAmount !== undefined) || null;
+        }
+
+        function openPedidoPastDayModal(id) {
+            const pedido = findPedido(id);
+            if (!pedido) return;
+            if (findSaleForPedido(pedido.id)) {
+                showNotification('⚠️ Esta comanda ya se facturó.', 'warning');
+                return;
+            }
+            pastDayPedidoId = id;
+            const yesterday = new Date();
+            yesterday.setDate(yesterday.getDate() - 1);
+            const dateInput = document.getElementById('pedido-pastday-date');
+            dateInput.value = formatDateISO(yesterday);
+            dateInput.max = formatDateISO(yesterday);
+            const methodSel = document.getElementById('pedido-pastday-method');
+            const m = pedido.paymentMethod === 'mercadopago' ? 'qr' : pedido.paymentMethod;
+            methodSel.value = ['cash', 'debit', 'transfer', 'qr', 'fiado'].includes(m) ? m : 'cash';
+            document.getElementById('pedido-pastday-info').textContent =
+                (pedido.comandaNumber ? 'Comanda #' + pedido.comandaNumber + ' · ' : '') + (pedido.customerName ? pedido.customerName + ' · ' : '') + '$' + formatMoney(pedido.total || 0);
+            updatePedidoPastDayNote();
+            document.getElementById('pedido-pastday-modal').classList.add('active');
+        }
+        window.openPedidoPastDayModal = openPedidoPastDayModal;
+
+        function closePedidoPastDayModal() {
+            document.getElementById('pedido-pastday-modal').classList.remove('active');
+            pastDayPedidoId = null;
+        }
+        window.closePedidoPastDayModal = closePedidoPastDayModal;
+
+        function updatePedidoPastDayNote() {
+            const note = document.getElementById('pedido-pastday-note');
+            const date = document.getElementById('pedido-pastday-date').value;
+            const method = document.getElementById('pedido-pastday-method').value;
+            const pedido = findPedido(pastDayPedidoId);
+            if (!note || !pedido) return;
+            const label = date ? date.split('-').reverse().join('/') : '-';
+            const closed = date ? getClosedCashCount(date) : null;
+            if (method === 'fiado') {
+                note.textContent = 'Queda como fiado del ' + label + ' a nombre de ' + (pedido.customerName || 'Cliente') + '. No entra plata hasta que se cobre.';
+            } else if (closed) {
+                const diff = closed.difference || 0;
+                const diffText = diff > 0 ? 'sobrante de $' + formatMoney(diff) : (diff < 0 ? 'faltante de $' + formatMoney(-diff) : 'sin diferencia');
+                note.textContent = 'El ' + label + ' cerró con ' + diffText + '. La venta se suma a ese día y el cierre se recalcula contra lo que contaste: el monto contado y los saldos de Caja/Cuenta no cambian, cambia el sobrante o faltante.';
+            } else {
+                note.textContent = 'El ' + label + ' no tiene cierre de caja: la venta se registra ese día y la plata entra a ' + (method === 'cash' ? 'Caja' : 'Cuenta') + ' ahora.';
+            }
+        }
+        window.updatePedidoPastDayNote = updatePedidoPastDayNote;
+
+        async function confirmPedidoPastDay() {
+            const id = pastDayPedidoId;
+            const date = document.getElementById('pedido-pastday-date').value;
+            const method = document.getElementById('pedido-pastday-method').value;
+            const today = formatDateISO(new Date());
+            if (!date || date >= today) { showNotification('Elegí un día anterior a hoy', 'error'); return; }
+            const pedido = findPedido(id);
+            if (!pedido) return;
+            if (method === 'fiado' && !pedido.customerName) { showNotification('Para fiado, poné el nombre del cliente en la comanda (✏️ Editar)', 'error'); return; }
+            closePedidoPastDayModal();
+            await cargarPedidoEnVenta(id, { date, method });
+        }
+        window.confirmPedidoPastDay = confirmPedidoPastDay;
+
+        function applyPastDaySaleToClose(sale, date) {
+            if (!sale) return;
+            const closed = getClosedCashCount(date);
+            if (!closed) return; // día sin cierre: la plata entra ahora, como cualquier venta
+            const before = closed.difference || 0;
+            if (sale.paymentMethod === 'cash') appState.cash -= sale.total;
+            else if (isDebitOrTransfer(sale.paymentMethod) || sale.paymentMethod === 'qr') appState.bank -= saleBankNet(sale);
+            writeCloseResult(closed, date, calculateCashExpected(date));
+            closed.timestamp = Date.now();
+            appState.balancesUpdatedAt = Date.now();
+            const fmt = (d) => d > 0 ? 'sobrante $' + formatMoney(d) : (d < 0 ? 'faltante $' + formatMoney(-d) : 'sin diferencia');
+            showNotification('📅 Venta registrada el ' + date.split('-').reverse().join('/') + '. Cierre de ese día: ' + fmt(before) + ' → ' + fmt(closed.difference || 0) + '. Caja y Cuenta no cambian.', 'success', 9000);
+            renderCashCountsList();
+            if (typeof renderCashDifferences === 'function') renderCashDifferences();
+        }
+
         // Pedidos activos (no cancelados), ordenados: primero los prioritarios (sin
         // hora -- el que se cargó primero va primero), después los que tienen
         // hora por fecha+hora. Se usa tanto para la lista en pantalla como para
@@ -12364,8 +12626,11 @@
         function getOrderedPedidos() {
             // 'entregado' = ya se facturó/vendió: sale de la lista activa (ya está en el
             // historial de ventas como la venta real que es, con su número de comanda).
+            // Las que ya tienen venta tampoco: el "entregado" puede perderse en la fusión con
+            // la nube (el pedido toma su fecha de createdAt, así que la copia vieja empata).
+            const invoiced = new Set((appState.sales || []).filter(s => s.pedidoId && !s.anulada).map(s => s.pedidoId));
             return (appState.pedidos || [])
-                .filter(p => p.status !== 'cancelado' && p.status !== 'entregado')
+                .filter(p => p.status !== 'cancelado' && p.status !== 'entregado' && !invoiced.has(p.id))
                 .sort((a, b) => {
                     const aUrgent = !a.scheduledTime;
                     const bUrgent = !b.scheduledTime;
@@ -12450,7 +12715,7 @@
                 // Si es un producto por peso (ej: jamón, caramelos sueltos), mostrar los
                 // gramos en vez de la cantidad "en unidades" (que puede ser una fracción
                 // rarísima, tipo 0.00009, sin ningún sentido para leer de un vistazo).
-                const itemsResumen = (pedido.items || []).map(i => `${i.weightGrams != null ? Math.round(i.weightGrams) + 'g' : i.quantity + 'x'} ${i.name}`).join(', ');
+                const itemsResumen = foldToppingItems(pedido.items).map(i => `${i.weightGrams != null ? Math.round(i.weightGrams) + 'g' : i.quantity + 'x'} ${i.name}`).join(', ');
                 const isUrgent = !pedido.scheduledTime && pedido.status === 'pendiente';
                 const cardClass = isUrgent ? 'border-red-500 bg-red-50 animate-pulse' : (statusColors[pedido.status] || 'border-gray-300 bg-gray-50');
                 const whenLabel = pedido.scheduledTime
@@ -12476,6 +12741,7 @@
                         <button onclick="marcarPedidoListo('${pedido.id}')" class="text-xs bg-white border px-2 py-1 rounded-lg font-bold hover:bg-green-50">${pedido.status === 'listo' ? '↩️ Volver a preparación' : '✅ Marcar como Listo'}</button>
                         <button onclick="${pedido.paymentStatus === 'pagado' ? `togglePedidoPagado('${pedido.id}')` : `openPedidoCobroModal('${pedido.id}')`}" class="text-xs bg-white border px-2 py-1 rounded-lg font-bold hover:bg-green-50">${pedido.paymentStatus === 'pagado' ? '↩️ Marcar sin pagar' : '💰 Cobrar'}</button>
                         ${pedido.items && pedido.items.length > 0 ? `<button onclick="cargarPedidoEnVenta('${pedido.id}')" class="text-xs bg-white border px-2 py-1 rounded-lg font-bold hover:bg-purple-50">${pedidoPagoResuelto(pedido) ? '🧾 Finalizar y Facturar' : '🛒 Pasar al Carrito'}</button>` : ''}
+                        ${pedido.items && pedido.items.length > 0 ? `<button onclick="openPedidoPastDayModal('${pedido.id}')" class="text-xs bg-white border px-2 py-1 rounded-lg font-bold hover:bg-purple-50" title="Comanda olvidada: registrarla como venta de un día anterior">📅 Facturar en otro día</button>` : ''}
                         <button onclick="printComanda(findPedido('${pedido.id}'))" class="text-xs bg-white border px-2 py-1 rounded-lg font-bold hover:bg-blue-50">🖨️ Comanda</button>
                         <button onclick="printPedidoVentaTicket(findPedido('${pedido.id}'))" class="text-xs bg-white border px-2 py-1 rounded-lg font-bold hover:bg-blue-50">🖨️ Ticket</button>
                         <button onclick="openPedidoModal('${pedido.id}')" class="text-xs bg-white border px-2 py-1 rounded-lg font-bold hover:bg-yellow-50">✏️ Editar</button>
@@ -12509,7 +12775,7 @@
             lines.push({ text: 'Emitido ' + now.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' }), align: 'center' });
             lines.push({ hr: true });
 
-            (pedido.items || []).forEach(item => {
+            foldToppingItems(pedido.items).forEach(item => {
                 const d = printItemDetail(item);
                 if (d.byAmount) {
                     lines.push({ text: item.name || 'Producto', align: 'left', bold: true, size: 'large' });
@@ -12556,7 +12822,7 @@
                 : 'PRIORIDAD #' + (getPedidoPriorityNumber(pedido) || '');
             const now = new Date();
             const emitidoHtml = 'Emitido: ' + now.toLocaleDateString('es-AR') + ' ' + now.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' });
-            const itemsHtml = (pedido.items || []).map(item => {
+            const itemsHtml = foldToppingItems(pedido.items).map(item => {
                 const d = printItemDetail(item);
                 return d.byAmount
                     ? `<div style="font-size:24px; font-weight:bold; margin-top:8px;">${escapeHtml(item.name || 'Producto')}</div><div style="font-size:24px;">$${formatMoney(d.subtotal)}</div>`
@@ -13576,6 +13842,59 @@
         }
         window.removeEditProdTopping = removeEditProdTopping;
 
+        // Agregados cargados en cualquier producto, sin repetir por nombre (gana el del
+        // producto editado más recientemente). Sirven de sugerencia para otros productos.
+        function getToppingLibrary() {
+            const byName = new Map();
+            const products = getActiveInventory().filter(p => !p.toppingOf && Array.isArray(p.toppings) && p.toppings.length)
+                .sort((a, b) => new Date(a.updatedAt || 0) - new Date(b.updatedAt || 0));
+            for (const p of products) {
+                for (const t of p.toppings) {
+                    const key = normalizeText(t.name || '');
+                    if (key) byName.set(key, { ...t, fromProduct: p.name });
+                }
+            }
+            return Array.from(byName.values()).sort((a, b) => a.name.localeCompare(b.name));
+        }
+
+        let toppingSuggestionCache = [];
+
+        function renderToppingSuggestions() {
+            const container = document.getElementById('edit-prod-topping-suggestions');
+            if (!container) return;
+            const own = new Set(editProdToppings.map(t => normalizeText(t.name || '')));
+            const q = normalizeText(document.getElementById('edit-prod-topping-name')?.value || '');
+            toppingSuggestionCache = getToppingLibrary()
+                .filter(t => !own.has(normalizeText(t.name)))
+                .filter(t => !q || normalizeText(t.name).includes(q));
+            if (toppingSuggestionCache.length === 0) { container.innerHTML = ''; return; }
+            container.innerHTML = `
+                <p class="text-xs text-teal-700 font-bold mb-1">Agregados de otros productos (tocá para sumarlo):</p>
+                <div class="flex flex-wrap gap-1">
+                    ${toppingSuggestionCache.slice(0, 30).map((t, i) => `
+                        <button type="button" onclick="addSuggestedTopping(${i})" class="text-xs bg-white border border-teal-300 text-teal-800 rounded-full px-2 py-1 hover:bg-teal-100"
+                            title="De ${escapeHtml(t.fromProduct)}${(t.components || []).length ? ' · ' + escapeHtml(t.components.map(c => (c.name || '') + ' ' + toppingComponentQtyLabel(c)).join(' + ')) : ''}">
+                            + ${escapeHtml(t.name)} $${formatMoney(t.price)}${(t.components || []).length ? ' 🧩' : ''}
+                        </button>`).join('')}
+                </div>`;
+        }
+        window.renderToppingSuggestions = renderToppingSuggestions;
+
+        // Copia el agregado (con sus ingredientes) a este producto. Al guardar se le
+        // crea su propia preparación (syncToppingProducts), no comparte la del otro.
+        function addSuggestedTopping(index) {
+            const t = toppingSuggestionCache[index];
+            if (!t) return;
+            const copy = { id: 'TOP-' + Date.now() + Math.random().toString(36).slice(2, 6), name: t.name, price: t.price };
+            if (Array.isArray(t.components) && t.components.length) copy.components = JSON.parse(JSON.stringify(t.components));
+            editProdToppings.push(copy);
+            const nameInput = document.getElementById('edit-prod-topping-name');
+            if (nameInput) nameInput.value = '';
+            renderEditProdToppingsList();
+            showNotification('Agregado "' + t.name + '" sumado (guardá el producto para que quede)', 'success');
+        }
+        window.addSuggestedTopping = addSuggestedTopping;
+
         function filterToppingComponents() {
             const search = document.getElementById('edit-prod-topping-comp-search')?.value.trim() || '';
             const currentProductId = document.getElementById('edit-product-modal')?.dataset?.productId;
@@ -13659,6 +13978,7 @@
         function renderEditProdToppingsList() {
             const container = document.getElementById('edit-prod-toppings-list');
             if (!container) return;
+            renderToppingSuggestions();
             if (editProdToppings.length === 0) {
                 container.innerHTML = '<p class="text-xs text-gray-400">Sin agregados configurados</p>';
                 return;
@@ -24511,17 +24831,33 @@
             }
         }
 
+        // Comandas sin facturar al cerrar caja: si se cierra con una ahí, esa plata sale
+        // como sobrante y la venta no queda anotada.
+        async function confirmCloseWithPendingPedidos() {
+            const pending = getOrderedPedidos().filter(p => (p.items && p.items.length > 0) || (p.total || 0) > 0);
+            if (pending.length === 0) return true;
+            const lines = pending.slice(0, 8).map(p => '• ' + (p.comandaNumber ? 'Comanda #' + p.comandaNumber : 'Pedido') +
+                (p.customerName ? ' — ' + p.customerName : '') + ' — $' + formatMoney(p.total || 0) +
+                (p.paymentStatus === 'pagado' ? ' (cobrada)' : (p.paymentMethod === 'fiado' ? ' (fiado)' : ' (sin cobrar)'))).join('\n');
+            const more = pending.length > 8 ? '\n… y ' + (pending.length - 8) + ' más' : '';
+            const total = pending.reduce((s, p) => s + (p.total || 0), 0);
+            return await showConfirmModal('⚠️ Tenés ' + pending.length + (pending.length === 1 ? ' comanda pendiente' : ' comandas pendientes') + ' sin facturar ($' + formatMoney(total) + '):\n' + lines + more +
+                '\n\nSi ya se cobraron y no las facturás, esa plata va a salir como sobrante y la venta no queda anotada. Facturalas en Pedidos antes de cerrar (o mañana con "📅 Facturar en otro día").\n\n¿Cerrar la caja igual?');
+        }
+
         async function saveCashClosing() {
+            const modal = document.getElementById('cash-count-modal');
+            const targetDate = modal.dataset.cashCountDate || formatDateISO(appState.activeDate || new Date());
             const closingCashRaw = document.getElementById('cash-count-closing').value;
             const closingBankRaw = document.getElementById('cash-count-closing-bank').value;
-            const closingCash = closingCashRaw === '' ? expected.cash : parseFloat(closingCashRaw);
-            const closingBank = closingBankRaw === '' ? expected.bank : parseFloat(closingBankRaw);
+            const expectedPre = calculateCashExpected(targetDate);
+            const closingCash = closingCashRaw === '' ? expectedPre.cash : parseFloat(closingCashRaw);
+            const closingBank = closingBankRaw === '' ? expectedPre.bank : parseFloat(closingBankRaw);
             if (isNaN(closingCash) || closingCash < 0 || isNaN(closingBank) || closingBank < 0) {
                 showNotification('Ingrese montos válidos para caja y cuenta', 'error');
                 return;
             }
-            const modal = document.getElementById('cash-count-modal');
-            const targetDate = modal.dataset.cashCountDate || formatDateISO(appState.activeDate || new Date());
+            if (targetDate === formatDateISO(new Date()) && !(await confirmCloseWithPendingPedidos())) return;
 
             // Validación de seguridad: la fecha del modal debe coincidir con la fecha activa
             const activeDate = formatDateISO(appState.activeDate || new Date());
@@ -36046,6 +36382,29 @@ RESULTADOS:
             <div class="flex gap-2 mt-4">
                 <button onclick="closeToppingPickerModal()" class="flex-1 bg-gray-200 text-gray-700 py-3 rounded-xl font-bold">Cancelar</button>
                 <button onclick="confirmToppingPicker()" class="flex-1 bg-teal-600 hover:bg-teal-700 text-white py-3 rounded-xl font-bold shadow-lg"><i class="fas fa-cart-plus"></i> Agregar</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Facturar una comanda olvidada en un día anterior (ver facturarPedidoEnOtroDia) -->
+    <div id="pedido-pastday-modal" class="modal">
+        <div class="bg-white rounded-2xl p-6 max-w-md w-full mx-4">
+            <h3 class="text-xl font-bold mb-1 text-purple-700">📅 Facturar en otro día</h3>
+            <p class="text-sm text-gray-500 mb-4" id="pedido-pastday-info"></p>
+            <label class="block text-sm font-medium text-gray-700 mb-1">Día de la venta</label>
+            <input type="date" id="pedido-pastday-date" class="w-full border rounded-lg px-3 py-2 mb-3" onchange="updatePedidoPastDayNote()">
+            <label class="block text-sm font-medium text-gray-700 mb-1">Cómo se pagó</label>
+            <select id="pedido-pastday-method" class="w-full border rounded-lg px-3 py-2 mb-3" onchange="updatePedidoPastDayNote()">
+                <option value="cash">Efectivo</option>
+                <option value="debit">Tarjeta de débito</option>
+                <option value="transfer">Transferencia</option>
+                <option value="qr">QR</option>
+                <option value="fiado">Fiado</option>
+            </select>
+            <p class="text-xs bg-purple-50 text-purple-800 rounded-lg p-3" id="pedido-pastday-note"></p>
+            <div class="flex gap-2 mt-4">
+                <button onclick="closePedidoPastDayModal()" class="flex-1 bg-gray-200 text-gray-700 py-3 rounded-xl font-bold">Cancelar</button>
+                <button onclick="confirmPedidoPastDay()" class="flex-1 bg-purple-600 hover:bg-purple-700 text-white py-3 rounded-xl font-bold shadow-lg">Facturar</button>
             </div>
         </div>
     </div>

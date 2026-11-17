@@ -281,6 +281,31 @@
             align-items: center !important;
             justify-content: center !important;
         }
+
+        /* Ventanas largas (ver enhanceModals): título con ✕ fijo arriba y Cancelar/Guardar fijos abajo */
+        .modal-sticky-head {
+            position: sticky;
+            top: 0;
+            z-index: 15;
+            background: #fff;
+        }
+        .modal-sticky-head.is-scrolled { box-shadow: 0 8px 8px -8px rgba(0, 0, 0, 0.2); }
+        .modal-sticky-foot {
+            position: sticky;
+            bottom: 0;
+            z-index: 15;
+            background: #fff;
+        }
+        .modal-sticky-foot.has-more { box-shadow: 0 -8px 8px -8px rgba(0, 0, 0, 0.2); }
+        .modal-x-btn {
+            flex-shrink: 0;
+            color: #9ca3af;
+            font-size: 1.25rem;
+            line-height: 1;
+            padding: 0.25rem 0.5rem;
+            border-radius: 0.5rem;
+        }
+        .modal-x-btn:hover { color: #4b5563; background: #f3f4f6; }
         
         /* FIX: Las secciones deben estar una encima de la otra sin superponerse */
         .section {
@@ -580,7 +605,7 @@
                     <button onclick="stockCountPrev()" id="stock-count-prev" class="bg-gray-200 text-gray-700 px-4 py-3 rounded-xl font-bold">←</button>
                     <button onclick="stockCountNext()" id="stock-count-next-btn" class="flex-1 bg-teal-600 text-white py-3 rounded-xl font-bold shadow hover:bg-teal-700">Siguiente →</button>
                 </div>
-                <button onclick="pauseStockCount()" class="w-full mt-3 bg-gray-100 hover:bg-gray-200 text-gray-700 py-3 rounded-xl font-bold text-base border-2 border-gray-200">💾 Salir y seguir después <span class="font-normal text-sm">(no se borra nada)</span></button>
+                <button onclick="pauseStockCount()" data-modal-close class="w-full mt-3 bg-gray-100 hover:bg-gray-200 text-gray-700 py-3 rounded-xl font-bold text-base border-2 border-gray-200">💾 Salir y seguir después <span class="font-normal text-sm">(no se borra nada)</span></button>
                 <button onclick="stockCountFinish(true)" class="w-full mt-2 bg-amber-50 hover:bg-amber-100 text-amber-700 py-3 rounded-xl font-bold text-base border-2 border-amber-200">Terminar antes <span class="font-normal text-sm">(resume solo lo ya contado)</span></button>
                 <button onclick="stockCountSkipForever()" class="w-full mt-2 bg-red-50 hover:bg-red-100 text-red-600 py-3 rounded-xl font-bold text-base border-2 border-red-200">🚫 No contar este producto nunca <span class="font-normal text-sm">(ej: elementos del negocio)</span></button>
             </div>
@@ -4925,6 +4950,145 @@
         
         // trendChartInstance se guarda en window para persistencia entre renders
 
+        // ==================== VENTANAS LARGAS (modales con scroll) ====================
+        // A pedido de Giuliano (nov 2026): en Editar producto y las demás ventanas largas había
+        // que bajar hasta el final para cerrar, y al volver a abrirlas aparecían abajo (el
+        // navegador recuerda dónde quedó el scroll). enhanceModals() las arregla todas al arrancar:
+        //  - cada ventana se abre desde arriba (salvo data-keep-scroll: Escanear factura se
+        //    cierra y se vuelve a abrir sola al confirmar cada línea, y tiene que quedar donde estaba);
+        //  - en las que tienen scroll, el título queda fijo arriba con una ✕, y la fila de
+        //    Cancelar / Guardar queda fija abajo.
+        // La ✕ aprieta el botón Cancelar/Cerrar que se ve en ese momento (o el marcado con
+        // data-modal-close), así hace exactamente lo mismo que ese botón.
+        function isModalOpenClass(cls) {
+            const list = String(cls || '').split(/\s+/);
+            return list.includes('active') && !list.includes('hidden');
+        }
+
+        function findModalCloseButtons(box) {
+            return Array.from(box.querySelectorAll('button')).filter(b =>
+                b.hasAttribute('data-modal-close') || /^(cancelar|cerrar)$/i.test(b.textContent.trim()));
+        }
+
+        // ¿Es lo último que se ve en la ventana? (datalist, script y campos ocultos no cuentan)
+        function isLastInModalBox(el, box) {
+            for (let n = el; n && n !== box; n = n.parentElement) {
+                let next = n.nextElementSibling;
+                while (next && (['DATALIST', 'SCRIPT', 'TEMPLATE'].includes(next.tagName) || (next.tagName === 'INPUT' && next.type === 'hidden'))) {
+                    next = next.nextElementSibling;
+                }
+                if (next) return false;
+            }
+            return true;
+        }
+
+        function enhanceModals() {
+            document.querySelectorAll('.modal').forEach(modal => {
+                const box = modal.firstElementChild;
+                if (!box || modal.dataset.enhanced) return;
+                modal.dataset.enhanced = '1';
+                let head = null;
+                let foot = null;
+                if (box.classList.contains('overflow-y-auto')) {
+                    const boxStyle = getComputedStyle(box);
+                    const padTop = boxStyle.paddingTop;
+                    const padBottom = boxStyle.paddingBottom;
+                    const closeButtons = findModalCloseButtons(box);
+
+                    // Título fijo arriba. Si es un título suelto, va en una fila con la ✕.
+                    head = box.firstElementChild;
+                    if (head && /^H[1-4]$/.test(head.tagName)) {
+                        const row = document.createElement('div');
+                        row.className = 'flex justify-between items-start gap-2';
+                        box.insertBefore(row, head);
+                        row.appendChild(head);
+                        Array.from(head.classList).filter(c => /^mb-/.test(c)).forEach(c => { head.classList.remove(c); row.classList.add(c); });
+                        head = row;
+                    }
+                    if (head) {
+                        const hasX = Array.from(head.querySelectorAll('button')).some(b => /fa-times|✕|×/.test(b.innerHTML));
+                        if (!hasX && closeButtons.length) {
+                            const x = document.createElement('button');
+                            x.type = 'button';
+                            x.className = 'modal-x-btn';
+                            x.title = 'Cerrar';
+                            x.innerHTML = '<i class="fas fa-times"></i>';
+                            x.addEventListener('click', () => {
+                                const visible = findModalCloseButtons(box).filter(b => b.offsetParent !== null);
+                                if (visible.length) visible[visible.length - 1].click();
+                            });
+                            // Lo que ya tenía el título al lado (⚙️, contador) queda junto a la ✕
+                            const extras = Array.from(head.children).slice(1);
+                            if (extras.length) {
+                                const group = document.createElement('div');
+                                group.className = 'flex items-center gap-1 shrink-0';
+                                extras.forEach(e => group.appendChild(e));
+                                group.appendChild(x);
+                                head.appendChild(group);
+                            } else {
+                                head.appendChild(x);
+                            }
+                        }
+                        // El margen de abajo pasa a ser relleno: se ve igual, y al bajar el
+                        // contenido pasa por debajo del título sin asomarse
+                        head.style.paddingBottom = getComputedStyle(head).marginBottom;
+                        head.style.marginBottom = '0';
+                        head.style.paddingTop = padTop;
+                        head.classList.add('modal-sticky-head');
+                        box.style.paddingTop = '0';
+                    }
+
+                    // Fila de Cancelar / Guardar fija abajo: la del último Cancelar/Cerrar, si es
+                    // una fila de botones y es lo último de la ventana
+                    const lastClose = closeButtons[closeButtons.length - 1];
+                    let row = lastClose ? lastClose.parentElement : null;
+                    if (row === box) {
+                        // Botón suelto (ej: "Cerrar" a todo el ancho): se lo pone en una fila
+                        row = document.createElement('div');
+                        box.insertBefore(row, lastClose);
+                        row.appendChild(lastClose);
+                    }
+                    const isButtonRow = row && Array.from(row.children).every(c => c.tagName === 'BUTTON');
+                    if (isButtonRow && !(head && head.contains(row)) && isLastInModalBox(row, box)) {
+                        foot = row;
+                        const marginTop = parseFloat(getComputedStyle(foot).marginTop) || 0;
+                        foot.style.marginTop = '0';
+                        foot.style.paddingTop = Math.max(marginTop, 12) + 'px';
+                        foot.style.paddingBottom = padBottom;
+                        foot.classList.add('modal-sticky-foot');
+                        box.style.paddingBottom = '0';
+                    }
+                }
+
+                const update = () => {
+                    if (head) head.classList.toggle('is-scrolled', box.scrollTop > 2);
+                    if (foot) foot.classList.toggle('has-more', box.scrollTop + box.clientHeight < box.scrollHeight - 2);
+                    // Al enfocar un campo, que no quede tapado por el título o los botones fijos
+                    if (head) box.style.scrollPaddingTop = head.offsetHeight + 'px';
+                    if (foot) box.style.scrollPaddingBottom = foot.offsetHeight + 'px';
+                };
+                if (head || foot) {
+                    box.addEventListener('scroll', update, { passive: true });
+                    if (typeof ResizeObserver === 'function') {
+                        const ro = new ResizeObserver(update);
+                        Array.from(box.children).forEach(c => ro.observe(c));
+                    }
+                }
+
+                // Al abrir: desde arriba
+                new MutationObserver(records => {
+                    // Se abrió: ahora está abierta y en algún momento de estos cambios estuvo cerrada
+                    // (cerrar y volver a abrir en el mismo clic llega junto)
+                    if (!isModalOpenClass(modal.className) || records.every(r => isModalOpenClass(r.oldValue))) return;
+                    if (!modal.hasAttribute('data-keep-scroll')) {
+                        box.scrollTop = 0;
+                        box.querySelectorAll('.overflow-y-auto, .overflow-auto').forEach(el => { el.scrollTop = 0; });
+                    }
+                    update();
+                }).observe(modal, { attributes: true, attributeFilter: ['class'], attributeOldValue: true });
+            });
+        }
+
         // ==================== INITIALIZATION ====================
         document.addEventListener('DOMContentLoaded', function() {
             // FIX: Asegurar que el body tenga el padding correcto
@@ -5027,6 +5191,9 @@
                 }
             }, { passive: false });
             
+            // Ventanas largas: ✕ y botones fijos, y que abran desde arriba
+            enhanceModals();
+
             // Inventory form handler
             const invForm = document.getElementById('add-inventory-form');
             if (invForm) {
@@ -6168,6 +6335,9 @@
             // búsqueda difusa sobre todo el inventario en CADA tecla si se escribe
             // rápido -- es el campo más usado de toda la app.
             sellSearchDebounceTimer = setTimeout(() => {
+                // El lector de códigos escribe y da Enter antes de los 100 ms: el producto ya se
+                // agregó y el buscador se limpió. Sin esto, la lista volvía a aparecer con el producto.
+                if (document.getElementById('sell-search-input').value.trim() !== search) return;
                 const activeInv = getActiveInventory().filter(p => !p.hiddenFromSale);
                 const results = fuzzySearchProducts(search, activeInv, 15, { sortBySales: true });
                 sellSearchCurrentResults = results;
@@ -6864,47 +7034,62 @@
         window.setCandyWeight = setCandyWeight;
         let candyMixManualQty = new Map(); // productId -> cantidad fijada a mano con los +/- (pisa el reparto automático para ESA variedad)
 
-        // Reparto automático PURO (sin overrides manuales) -- se usa como base,
-        // tanto para todas las variedades cuando no se tocó ningún +/- a mano,
-        // como para repartir lo que queda de presupuesto entre las variedades que
-        // NO se ajustaron a mano (ver computeCandyMixDistribution).
+        // Reparto parejo (a pedido de Giuliano, nov 2026): la MISMA cantidad de caramelos de
+        // cada variedad. Antes se repartía la plata por igual y la variedad más barata se
+        // llevaba el doble de caramelos ($2000 entre dos butter de $100 y masticables de $50
+        // daba 7, 6 y 14; ahora da 8, 8 y 8). Primero N de cada una (N = cuántas veces entra
+        // "uno de cada una" en el monto); con lo que sobra, uno más a las variedades que entren
+        // sin pasarse, con la combinación que más se acerca al monto. Así ninguna variedad
+        // tiene más de un caramelo de diferencia con otra. Es la base para todas cuando no se
+        // tocó ningún +/- a mano, y para repartir lo que queda entre las que no se tocaron
+        // (ver computeCandyMixDistribution).
         function computeEvenCandyShare(targetTotal, products) {
-            const n = products.length;
-            if (n === 0 || !targetTotal || targetTotal <= 0) {
-                return products.map(p => ({ product: p, qty: 0, subtotal: 0 }));
-            }
-            const share = targetTotal / n;
-            const results = products.map(p => {
-                const price = getCandyUnitPrice(p);
-                const qty = price > 0 ? Math.floor(share / price) : 0;
-                return { product: p, qty, subtotal: qty * price };
+            const results = products.map(p => ({ product: p, qty: 0, subtotal: 0 }));
+            const toCents = (v) => Math.round((v || 0) * 100);
+            const targetCents = toCents(targetTotal);
+            const priced = results.map((r, i) => ({ i, cents: toCents(getCandyUnitPrice(r.product)) })).filter(x => x.cents > 0);
+            if (priced.length === 0 || targetCents <= 0) return results;
+            const setCents = priced.reduce((sum, x) => sum + x.cents, 0);
+            const base = Math.floor(targetCents / setCents);
+            const extra = pickCandyExtras(priced, targetCents - base * setCents);
+            priced.forEach(x => {
+                const r = results[x.i];
+                r.qty = base + (extra.has(x.i) ? 1 : 0);
+                r.subtotal = r.qty * getCandyUnitPrice(r.product);
             });
-            let spent = results.reduce((s, r) => s + r.subtotal, 0);
-            let remainder = targetTotal - spent;
-            let progress = true;
-            let guard = 0;
-            while (remainder > 0.004 && progress && guard < 10000) {
-                guard++;
-                progress = false;
-                for (const r of results) {
-                    const price = getCandyUnitPrice(r.product);
-                    if (price > 0 && price <= remainder + 0.004) {
-                        r.qty += 1;
-                        r.subtotal += price;
-                        remainder -= price;
-                        progress = true;
-                    }
-                    if (remainder <= 0.004) break;
-                }
-            }
             return results;
+        }
+
+        // A qué variedades darles uno más con lo que sobra (en centavos): la combinación que
+        // más se acerca sin pasarse. Si dos combinaciones suman lo mismo, gana la que usa las
+        // primeras elegidas.
+        function pickCandyExtras(priced, leftCents) {
+            const firstChosen = (a, b) => {
+                for (let k = 0; k < Math.min(a.length, b.length); k++) if (a[k] !== b[k]) return a[k] < b[k];
+                return a.length > b.length;
+            };
+            let reachable = new Map([[0, []]]); // suma -> variedades (índices, en orden de elección)
+            for (const x of priced) {
+                if (x.cents > leftCents) continue;
+                const next = new Map(reachable);
+                for (const [sum, used] of reachable) {
+                    const total = sum + x.cents;
+                    if (total > leftCents) continue;
+                    const combo = used.concat(x.i);
+                    if (!next.has(total) || firstChosen(combo, next.get(total))) next.set(total, combo);
+                }
+                reachable = next;
+                if (reachable.size > 20000) break; // muchísimas variedades con precios raros: alcanza con lo que hay
+            }
+            let best = 0;
+            for (const total of reachable.keys()) if (total > best) best = total;
+            return new Set(reachable.get(best));
         }
 
         // El reparto QUE SE MUESTRA: respeta cualquier cantidad fijada a mano (con
         // los +/-) tal cual quedó, y reparte el resto del monto (lo que sobra
-        // después de descontar lo ya fijado a mano) de forma pareja entre las
-        // variedades que todavía no se tocaron a mano -- mismo criterio de antes
-        // (el primero elegido de ESE subgrupo se lleva el redondeo para arriba).
+        // después de descontar lo ya fijado a mano) parejo entre las variedades
+        // que todavía no se tocaron a mano (ver computeEvenCandyShare).
         function computeCandyMixDistribution(targetTotal, products) {
             const results = products.map(p => ({ product: p, qty: 0, subtotal: 0 }));
             let manualSpent = 0;
@@ -7041,7 +7226,8 @@
 
         // Tocar el check de una variedad la agrega/saca de la lista de elegidas
         // (sin tener que buscarla por nombre cada vez) -- el ORDEN en que se van
-        // tocando es la prioridad: la primera elegida es la que más unidades recibe.
+        // tocando es la prioridad: si la plata no alcanza para uno más de todas, el
+        // caramelo de más va primero a las primeras elegidas.
         function toggleCandyMixSelection(productId, checked) {
             const product = appState.inventory.find(p => p.id === productId);
             if (!product) return;
@@ -7055,47 +7241,29 @@
         }
         window.toggleCandyMixSelection = toggleCandyMixSelection;
 
-        // +1/-1 a mano sobre una variedad YA elegida: para que el total gastado no
-        // se mueva solo, se le saca (o se le da) esa misma unidad a OTRA variedad.
-        // Al subir una, se le saca a la de MENOR prioridad (la última de la lista)
-        // que todavía tenga unidades -- así nunca rompe la regla de "el primero
-        // elegido se lleva más". Al bajar una, esa unidad liberada se le da a la
-        // de MAYOR prioridad (la primera de la lista). Las dos variedades tocadas
-        // quedan "fijadas" a esa cantidad exacta (no se vuelven a recalcular solas
-        // si después cambiás el monto total -- para eso, sacá el check y volvé a
-        // tildar la variedad).
+        // +1/−1 a mano sobre una variedad elegida: queda fijada en esa cantidad y lo que
+        // queda del monto se vuelve a repartir parejo entre las demás que no se tocaron.
+        // Antes se le sacaba la unidad a otra variedad, y con precios distintos el total
+        // se pasaba del monto. Nunca se pasa: si no alcanza para uno más, avisa.
+        // "↺ Repartir parejo" borra los cambios hechos a mano; si cambiás el monto, lo
+        // fijado a mano queda igual.
         function adjustCandyMixManualQty(productId, delta) {
-            if (candyMixProducts.length < 2) {
-                showNotification('Agregá al menos otra variedad más para poder mover unidades entre ellas', 'warning');
-                return;
-            }
             const target = parseFloat(document.getElementById('candy-mix-target')?.value) || 0;
-            const distribution = computeCandyMixDistribution(target, candyMixProducts);
             const idx = candyMixProducts.findIndex(p => p.id === productId);
             if (idx === -1) return;
-            const currentQty = distribution[idx].qty;
-
+            const distribution = computeCandyMixDistribution(target, candyMixProducts);
+            const newQty = distribution[idx].qty + delta;
+            if (newQty < 0) return;
             if (delta > 0) {
-                // Buscar de atrás para adelante (menor prioridad primero) una
-                // variedad DISTINTA con unidades para sacarle 1.
-                let donorIdx = -1;
-                for (let i = candyMixProducts.length - 1; i >= 0; i--) {
-                    if (i !== idx && distribution[i].qty > 0) { donorIdx = i; break; }
-                }
-                if (donorIdx === -1) {
-                    showNotification('No hay de dónde sacar una unidad más -- las demás variedades ya están en 0', 'warning');
+                const product = candyMixProducts[idx];
+                const fixedOthers = candyMixProducts.reduce((sum, p, i) =>
+                    sum + (i !== idx && candyMixManualQty.has(p.id) ? distribution[i].subtotal : 0), 0);
+                if (fixedOthers + newQty * getCandyUnitPrice(product) > target + 0.004) {
+                    showNotification('Con $' + formatMoney(target) + ' no alcanza para otro ' + product.name + ': subí el monto o bajá otra variedad', 'warning', 4000);
                     return;
                 }
-                candyMixManualQty.set(candyMixProducts[donorIdx].id, distribution[donorIdx].qty - 1);
-                candyMixManualQty.set(productId, currentQty + 1);
-            } else {
-                if (currentQty <= 0) return;
-                // Darle la unidad liberada a la de MAYOR prioridad (la primera
-                // de la lista) que no sea esta misma.
-                let recipientIdx = (idx === 0) ? 1 : 0;
-                candyMixManualQty.set(candyMixProducts[recipientIdx].id, distribution[recipientIdx].qty + 1);
-                candyMixManualQty.set(productId, currentQty - 1);
             }
+            candyMixManualQty.set(productId, newQty);
             renderCandyMixList();
         }
         window.adjustCandyMixManualQty = adjustCandyMixManualQty;
@@ -7140,9 +7308,22 @@
             }).join('');
 
             const totalSpent = distribution.reduce((s, r) => s + r.subtotal, 0);
-            if (spentEl) spentEl.textContent = '$' + formatMoney(totalSpent) + ' / $' + formatMoney(target);
+            // Si no se puede llegar justo al monto sin desparejar, se cobra lo que se lleva
+            const left = Math.round((target - totalSpent) * 100) / 100;
+            const leftText = (!candyMixProducts.length || target <= 0) ? ''
+                : left >= 0.01 ? ' · sobran $' + formatMoney(left)
+                : left <= -0.01 ? ' · se pasa $' + formatMoney(-left) : '';
+            if (spentEl) spentEl.textContent = '$' + formatMoney(totalSpent) + ' / $' + formatMoney(target) + leftText;
+            document.getElementById('candy-mix-reset')?.classList.toggle('hidden', candyMixManualQty.size === 0);
         }
         window.renderCandyMixList = renderCandyMixList;
+
+        // Saca los cambios hechos con + y − y vuelve al reparto parejo
+        function resetCandyMixManual() {
+            candyMixManualQty.clear();
+            renderCandyMixList();
+        }
+        window.resetCandyMixManual = resetCandyMixManual;
 
         async function confirmCandyMix() {
             const target = parseFloat(document.getElementById('candy-mix-target')?.value) || 0;
@@ -9500,6 +9681,9 @@
             appState.sales.push(sale);
             approvedStockShortfalls.clear(); // las aprobaciones de vender sin stock valen para esta venta
             if (internalCode) markSaleInternal(sale, internalCode.name);
+            // Comanda facturada con la fecha de trabajo en un día anterior que ya cerró: la plata
+            // ya estaba contada en ese cierre (ver applyPastDaySaleToClose)
+            else if (sale.pedidoId && sale.date < formatDateISO(new Date())) applyPastDaySaleToClose(sale, sale.date);
 
             // Tracking de facturación blanco/negro
             if (!appState.invoiceTracking) {
@@ -12337,9 +12521,9 @@
             if (pedidoObj && pedidoObj !== live) pedidoObj.status = 'entregado';
         }
 
-        // pastDay = { date, method }: comanda olvidada que se registra como venta de un día
-        // anterior (ver facturarPedidoEnOtroDia). Va directo, como "Finalizar y Facturar".
-        async function cargarPedidoEnVenta(id, pastDay) {
+        // Si la fecha de trabajo es un día anterior, la venta va a ese día (comanda olvidada):
+        // completeSale recalcula el cierre de ese día con applyPastDaySaleToClose.
+        async function cargarPedidoEnVenta(id) {
             const pedido = (appState.pedidos || []).find(p => p.id === id);
             if (!pedido) return;
             if (!pedido.items || pedido.items.length === 0) {
@@ -12357,7 +12541,9 @@
                 return;
             }
 
-            const yaPagado = !!pastDay || pedidoPagoResuelto(pedido);
+            const yaPagado = pedidoPagoResuelto(pedido);
+            const workDate = formatDateISO(appState.activeDate || new Date());
+            const isPastDay = workDate < formatDateISO(new Date());
 
             // Si todavía no se cobró, hace falta pasar por el carrito de Vender para que
             // el cajero elija el método de pago -- ahí sí hay que avisar si se pisa lo
@@ -12367,10 +12553,15 @@
                 return;
             }
 
-            const confirmMsg = yaPagado
+            let confirmMsg = yaPagado
                 ? '¿Facturar este pedido? El pago ya está resuelto (cobrado o anotado como fiado): se va a registrar la venta directamente, sin pedir el pago de nuevo.'
                 : '¿Pasar este pedido al carrito de venta? Se va a marcar como entregado.';
-            if (!pastDay && !(await showConfirmModal(confirmMsg))) return;
+            if (isPastDay) {
+                const closed = getClosedCashCount(workDate);
+                confirmMsg += '\n\n📅 La fecha de trabajo es el ' + workDate.split('-').reverse().join('/') + ': la venta se registra ese día.'
+                    + (closed ? ' Ese día ya tiene cierre: el monto contado y los saldos de Caja/Cuenta no cambian, se recalcula el sobrante o faltante.' : '');
+            }
+            if (!(await showConfirmModal(confirmMsg))) return;
 
             // Mientras estaba abierta la confirmación pudo facturarse por otro lado (doble clic,
             // otra ventana): volver a chequear antes de seguir.
@@ -12440,13 +12631,10 @@
                 const cashInput = document.getElementById('cash-received');
                 const savedCashReceived = cashInput ? cashInput.value : null;
                 const salesCountBefore = appState.sales.length;
-                const savedActiveDate = appState.activeDate;
 
                 try {
-                    if (pastDay) {
-                        pastDaySaleDate = pastDay.date;
-                        appState.activeDate = new Date(pastDay.date + 'T12:00:00');
-                    }
+                    // Ya se confirmó arriba con la fecha: completeSale no vuelve a preguntar
+                    if (isPastDay) pastDaySaleDate = workDate;
                     appState.cart = pedidoCartItems;
                     // El precio de la comanda ya estaba fijado al armarla -- si el
                     // cajero tiene un código de precio especial activo en SU carrito
@@ -12457,7 +12645,7 @@
 
                     // "mercadopago" (pedido online ya cobrado) se trata como "qr" para la
                     // plata: en los dos casos entra a la cuenta, no a la caja física.
-                    const method = pastDay ? pastDay.method : (isDebitOrTransfer(pedido.paymentMethod) || pedido.paymentMethod === 'qr' || pedido.paymentMethod === 'fiado')
+                    const method = (isDebitOrTransfer(pedido.paymentMethod) || pedido.paymentMethod === 'qr' || pedido.paymentMethod === 'fiado')
                         ? pedido.paymentMethod
                         : (pedido.paymentMethod === 'mercadopago' ? 'qr' : 'cash');
                     setPaymentMethod(method);
@@ -12475,10 +12663,7 @@
                     skipPostSaleCartClear = true;
                     await completeSale();
                 } finally {
-                    if (pastDay) {
-                        pastDaySaleDate = null;
-                        appState.activeDate = savedActiveDate;
-                    }
+                    pastDaySaleDate = null;
                     appState.cart = savedCart;
                     appState.cartSubtotal = savedSubtotal;
                     appState.cartDiscount = savedDiscount;
@@ -12500,7 +12685,6 @@
                 // como estaba para poder reintentarlo.
                 if (appState.sales.length > salesCountBefore) {
                     marcarPedidoEntregado(pedido.id, pedido);
-                    if (pastDay) applyPastDaySaleToClose(findSaleForPedido(pedido.id), pastDay.date);
                     saveToLocalStorage();
                 } else {
                     // No llegó a venderse -- completeSale() nunca llegó al setTimeout
@@ -12529,79 +12713,15 @@
             }
         }
 
-        // ==================== COMANDA OLVIDADA: FACTURAR EN OTRO DÍA ====================
+        // ==================== COMANDA OLVIDADA: FACTURAR CON LA FECHA DE TRABAJO EN OTRO DÍA ====================
         // La plata de esa comanda ya estaba en la caja cuando se contó el cierre de ese día
         // (salió como sobrante). Se registra la venta en ese día, se saca de los saldos lo
         // que completeSale sumó (ya estaba contado) y se recalcula el cierre contra lo
         // contado: el monto del cierre no cambia, cambia el sobrante/faltante.
-        let pastDayPedidoId = null;
 
         function getClosedCashCount(date) {
             return (appState.cashCounts || []).find(c => c.date === date && c.closingAmount !== null && c.closingAmount !== undefined) || null;
         }
-
-        function openPedidoPastDayModal(id) {
-            const pedido = findPedido(id);
-            if (!pedido) return;
-            if (findSaleForPedido(pedido.id)) {
-                showNotification('⚠️ Esta comanda ya se facturó.', 'warning');
-                return;
-            }
-            pastDayPedidoId = id;
-            const yesterday = new Date();
-            yesterday.setDate(yesterday.getDate() - 1);
-            const dateInput = document.getElementById('pedido-pastday-date');
-            dateInput.value = formatDateISO(yesterday);
-            dateInput.max = formatDateISO(yesterday);
-            const methodSel = document.getElementById('pedido-pastday-method');
-            const m = pedido.paymentMethod === 'mercadopago' ? 'qr' : pedido.paymentMethod;
-            methodSel.value = ['cash', 'debit', 'transfer', 'qr', 'fiado'].includes(m) ? m : 'cash';
-            document.getElementById('pedido-pastday-info').textContent =
-                (pedido.comandaNumber ? 'Comanda #' + pedido.comandaNumber + ' · ' : '') + (pedido.customerName ? pedido.customerName + ' · ' : '') + '$' + formatMoney(pedido.total || 0);
-            updatePedidoPastDayNote();
-            document.getElementById('pedido-pastday-modal').classList.add('active');
-        }
-        window.openPedidoPastDayModal = openPedidoPastDayModal;
-
-        function closePedidoPastDayModal() {
-            document.getElementById('pedido-pastday-modal').classList.remove('active');
-            pastDayPedidoId = null;
-        }
-        window.closePedidoPastDayModal = closePedidoPastDayModal;
-
-        function updatePedidoPastDayNote() {
-            const note = document.getElementById('pedido-pastday-note');
-            const date = document.getElementById('pedido-pastday-date').value;
-            const method = document.getElementById('pedido-pastday-method').value;
-            const pedido = findPedido(pastDayPedidoId);
-            if (!note || !pedido) return;
-            const label = date ? date.split('-').reverse().join('/') : '-';
-            const closed = date ? getClosedCashCount(date) : null;
-            if (method === 'fiado') {
-                note.textContent = 'Queda como fiado del ' + label + ' a nombre de ' + (pedido.customerName || 'Cliente') + '. No entra plata hasta que se cobre.';
-            } else if (closed) {
-                const diff = closed.difference || 0;
-                const diffText = diff > 0 ? 'sobrante de $' + formatMoney(diff) : (diff < 0 ? 'faltante de $' + formatMoney(-diff) : 'sin diferencia');
-                note.textContent = 'El ' + label + ' cerró con ' + diffText + '. La venta se suma a ese día y el cierre se recalcula contra lo que contaste: el monto contado y los saldos de Caja/Cuenta no cambian, cambia el sobrante o faltante.';
-            } else {
-                note.textContent = 'El ' + label + ' no tiene cierre de caja: la venta se registra ese día y la plata entra a ' + (method === 'cash' ? 'Caja' : 'Cuenta') + ' ahora.';
-            }
-        }
-        window.updatePedidoPastDayNote = updatePedidoPastDayNote;
-
-        async function confirmPedidoPastDay() {
-            const id = pastDayPedidoId;
-            const date = document.getElementById('pedido-pastday-date').value;
-            const method = document.getElementById('pedido-pastday-method').value;
-            const today = formatDateISO(new Date());
-            if (!date || date >= today) { showNotification('Elegí un día anterior a hoy', 'error'); return; }
-            const pedido = findPedido(id);
-            if (!pedido) return;
-            if (method === 'fiado' && !pedido.customerName) { showNotification('Para fiado, poné el nombre del cliente en la comanda (✏️ Editar)', 'error'); return; }
-            closePedidoPastDayModal();
-            await cargarPedidoEnVenta(id, { date, method });
-        }
-        window.confirmPedidoPastDay = confirmPedidoPastDay;
 
         function applyPastDaySaleToClose(sale, date) {
             if (!sale) return;
@@ -12741,7 +12861,6 @@
                         <button onclick="marcarPedidoListo('${pedido.id}')" class="text-xs bg-white border px-2 py-1 rounded-lg font-bold hover:bg-green-50">${pedido.status === 'listo' ? '↩️ Volver a preparación' : '✅ Marcar como Listo'}</button>
                         <button onclick="${pedido.paymentStatus === 'pagado' ? `togglePedidoPagado('${pedido.id}')` : `openPedidoCobroModal('${pedido.id}')`}" class="text-xs bg-white border px-2 py-1 rounded-lg font-bold hover:bg-green-50">${pedido.paymentStatus === 'pagado' ? '↩️ Marcar sin pagar' : '💰 Cobrar'}</button>
                         ${pedido.items && pedido.items.length > 0 ? `<button onclick="cargarPedidoEnVenta('${pedido.id}')" class="text-xs bg-white border px-2 py-1 rounded-lg font-bold hover:bg-purple-50">${pedidoPagoResuelto(pedido) ? '🧾 Finalizar y Facturar' : '🛒 Pasar al Carrito'}</button>` : ''}
-                        ${pedido.items && pedido.items.length > 0 ? `<button onclick="openPedidoPastDayModal('${pedido.id}')" class="text-xs bg-white border px-2 py-1 rounded-lg font-bold hover:bg-purple-50" title="Comanda olvidada: registrarla como venta de un día anterior">📅 Facturar en otro día</button>` : ''}
                         <button onclick="printComanda(findPedido('${pedido.id}'))" class="text-xs bg-white border px-2 py-1 rounded-lg font-bold hover:bg-blue-50">🖨️ Comanda</button>
                         <button onclick="printPedidoVentaTicket(findPedido('${pedido.id}'))" class="text-xs bg-white border px-2 py-1 rounded-lg font-bold hover:bg-blue-50">🖨️ Ticket</button>
                         <button onclick="openPedidoModal('${pedido.id}')" class="text-xs bg-white border px-2 py-1 rounded-lg font-bold hover:bg-yellow-50">✏️ Editar</button>
@@ -17360,6 +17479,7 @@
                     </div>
                     <p class="text-[9px] text-gray-400 mt-0.5 truncate" title="${escapeHtml(item.rawName)}">Factura: "${escapeHtml(item.rawName)}"</p>
                     ${stockInfo ? `<p class="text-[9px] text-gray-400">${stockInfo}</p>` : ''}
+                    ${renderScanAutoSaleNote(item, matchedProduct)}
                     <div class="flex gap-2 mt-0.5 flex-wrap">
                         <button onclick="setScanItemType('${item.localId}', 'new')" class="text-[9px] text-gray-400 hover:text-green-600">🆕 Es nuevo</button>
                         <button onclick="setScanItemType('${item.localId}', 'expense')" class="text-[9px] text-gray-400 hover:text-red-600">🧾 Es gasto</button>
@@ -17442,6 +17562,34 @@
                 </td>
             </tr>`;
         }
+
+        // Ventas sin stock pendientes de conciliar (Stock Gratis automático) del producto de la
+        // fila: si se tilda, al confirmar la línea esas unidades se toman como parte de esta compra.
+        function getScanAutoSaleInfo(product) {
+            if (!product) return null;
+            const entries = getPendingAutoSaleEntries(product.id);
+            if (!entries.length) return null;
+            const qty = entries.reduce((sum, f) => sum + f.quantity, 0);
+            const isWeight = product.saleByWeight && product.weightPerUnit > 0;
+            const label = isWeight ? Math.round(qty * product.weightPerUnit) + ' g' : (Math.round(qty * 1000) / 1000) + ' u.';
+            return { entries, qty, label, since: entries.map(f => f.date).sort()[0] };
+        }
+
+        function renderScanAutoSaleNote(item, product) {
+            const info = getScanAutoSaleInfo(product);
+            if (!info) return '';
+            const on = item.reconcileAutoSale !== false;
+            return `<label class="mt-1 flex items-start gap-1 text-[10px] leading-tight bg-amber-50 border border-amber-300 text-amber-800 rounded px-1.5 py-1 cursor-pointer" title="Se vendieron sin tener stock cargado. Si eran de esta compra, se descuentan de lo que se agrega y se les pone el costo de esta factura.">
+                <input type="checkbox" class="mt-0.5" ${on ? 'checked' : ''} onchange="toggleScanItemReconcile('${item.localId}', this.checked)">
+                <span>⚠️ Vendiste <b>${info.label}</b> sin stock (desde el ${info.since.split('-').reverse().join('/')}). <b>Eran de esta compra</b>: se cargan solo las que faltan.</span>
+            </label>`;
+        }
+
+        function toggleScanItemReconcile(localId, checked) {
+            const item = scanInvoiceItems.find(i => i.localId === localId);
+            if (item) item.reconcileAutoSale = !!checked;
+        }
+        window.toggleScanItemReconcile = toggleScanItemReconcile;
 
         function updateScanStockQtyField(localId, field, value) {
             const item = scanInvoiceItems.find(i => i.localId === localId);
@@ -18205,6 +18353,48 @@
                 recordInvoiceSupplierCorrection(item, cantUnitQty, Math.round(pricePerCantUnit * 100) / 100);
             }
 
+            // Ventas sin stock de este producto que eran de esta compra: se concilian con el
+            // costo de la factura (y su plata), y se carga solo el resto. Si la factura trae
+            // menos de lo vendido sin stock, se concilian las más viejas que entren.
+            let qtyForStock = qtyToAdd;
+            let costForStock = costToUse;
+            let reconciledText = '';
+            const autoInfo = item.reconcileAutoSale !== false ? getScanAutoSaleInfo(matchedProduct) : null;
+            if (autoInfo) {
+                const totalUnits = isWeightMode ? qtyToAdd / matchedProduct.weightPerUnit : qtyToAdd;
+                const unitCost = isWeightMode ? (costToUse / totalUnits) : costToUse;
+                const chosen = [];
+                let used = 0;
+                autoInfo.entries.slice().sort((a, b) => String(a.date).localeCompare(String(b.date))).forEach(e => {
+                    if (used + e.quantity <= totalUnits + 1e-9) { chosen.push(e); used += e.quantity; }
+                });
+                if (chosen.length) {
+                    reconcileAutoSaleEntriesAsPurchase(matchedProduct, chosen, unitCost, item.paymentMethod, item.invoiceType, !!item.vatApplied);
+                    const leftUnits = Math.max(0, totalUnits - used);
+                    qtyForStock = isWeightMode ? Math.round(leftUnits * matchedProduct.weightPerUnit * 1000) / 1000 : Math.round(leftUnits * 1e6) / 1e6;
+                    if (isWeightMode) costForStock = Math.round(unitCost * leftUnits * 100) / 100;
+                    reconciledText = (isWeightMode ? Math.round(used * matchedProduct.weightPerUnit) + ' g' : (Math.round(used * 1000) / 1000)) + ' ya vendidas sin stock';
+                }
+            }
+            if (!(qtyForStock > 0)) {
+                // Todo lo de la factura ya se había vendido: no queda stock para cargar,
+                // solo se actualiza el costo de referencia (y el precio si se cambió).
+                matchedProduct.cost = isWeightMode ? (costToUse / (qtyToAdd / matchedProduct.weightPerUnit)) : costToUse;
+                matchedProduct.vatApplied = !!item.vatApplied;
+                const np = parseFloat(item.newPrice);
+                if (np > 0) matchedProduct.salePrice = np;
+                matchedProduct.updatedAt = Date.now();
+                scanInvoiceItems = scanInvoiceItems.filter(i => i.localId !== localId);
+                if (!suppressRenderAllForBatch) {
+                    saveToLocalStorage();
+                    renderAll();
+                    if (scanInvoiceItems.length > 0) openScanInvoiceModal(); else renderScanInvoiceItems();
+                }
+                showNotification('✅ ' + matchedProduct.name + ': conciliadas ' + reconciledText + '. No quedó stock para agregar.', 'success', 6000);
+                return;
+            }
+            if (reconciledText) showNotification('🔗 ' + matchedProduct.name + ': conciliadas ' + reconciledText + ' con esta compra. Se agrega el resto.', 'success', 6000);
+
             scanInvoiceReturnPending = true;
             closeScanInvoiceModal();
             // Precarga el modal real de Agregar Stock y lo confirma directo (un
@@ -18216,8 +18406,8 @@
             const expiryInput = document.getElementById('add-stock-expiry');
             const vatInput = document.getElementById('add-stock-vat');
             const priceInput = document.getElementById('add-stock-new-price');
-            if (qtyInput) qtyInput.value = qtyToAdd;
-            if (costInput) costInput.value = costToUse;
+            if (qtyInput) qtyInput.value = qtyForStock;
+            if (costInput) costInput.value = costForStock;
             if (expiryInput) expiryInput.value = item.expiry || '';
             if (vatInput) vatInput.checked = !!item.vatApplied;
             if (priceInput && item.newPrice) priceInput.value = item.newPrice;
@@ -24842,7 +25032,7 @@
             const more = pending.length > 8 ? '\n… y ' + (pending.length - 8) + ' más' : '';
             const total = pending.reduce((s, p) => s + (p.total || 0), 0);
             return await showConfirmModal('⚠️ Tenés ' + pending.length + (pending.length === 1 ? ' comanda pendiente' : ' comandas pendientes') + ' sin facturar ($' + formatMoney(total) + '):\n' + lines + more +
-                '\n\nSi ya se cobraron y no las facturás, esa plata va a salir como sobrante y la venta no queda anotada. Facturalas en Pedidos antes de cerrar (o mañana con "📅 Facturar en otro día").\n\n¿Cerrar la caja igual?');
+                '\n\nSi ya se cobraron y no las facturás, esa plata va a salir como sobrante y la venta no queda anotada. Facturalas en Pedidos antes de cerrar (o después, poniendo la fecha de trabajo en este día).\n\n¿Cerrar la caja igual?');
         }
 
         async function saveCashClosing() {
@@ -26418,6 +26608,41 @@
         // costo de TODO lo que se compró en esa entrega -- incluidas las unidades que ya
         // se habían vendido antes de cargar la compra, que hasta ahora no quedaban
         // anotadas en ningún lado como plata gastada de verdad.
+        // Las unidades vendidas sin stock (Stock Gratis automático) eran de una compra real:
+        // corrige su costo, las marca conciliadas y registra la plata que costaron (salida de
+        // Caja/Cuenta + Inversión). Ese stock ya se sumó y se vendió, así que no se vuelve a
+        // cargar. unitCost = costo por unidad de stock (con IVA si corresponde).
+        function reconcileAutoSaleEntriesAsPurchase(product, entries, unitCost, source, invoiceType, vatApplied) {
+            const coveredQty = entries.reduce((sum, f) => sum + f.quantity, 0);
+            entries.forEach(entry => {
+                entry.cost = Math.round(unitCost * entry.quantity * 100) / 100;
+                entry.reconciled = true;
+                entry.reconciledAsPurchase = true;
+            });
+            const coveredRealCost = Math.round(coveredQty * unitCost * 100) / 100;
+            if (!(coveredRealCost > 0)) return 0;
+            if (source === 'cash') appState.cash -= coveredRealCost;
+            else appState.bank -= coveredRealCost;
+            if (!appState.invoiceTracking) appState.invoiceTracking = { purchasedWhite: 0, purchasedBlack: 0, soldWhite: 0, soldBlack: 0, soldDebit: 0 };
+            if (invoiceType === 'white') appState.invoiceTracking.purchasedWhite += coveredRealCost;
+            else appState.invoiceTracking.purchasedBlack += coveredRealCost;
+            const isWeight = product.saleByWeight && product.weightPerUnit > 0;
+            const qtyText = isWeight ? Math.round(coveredQty * product.weightPerUnit) + ' g' : (Math.round(coveredQty * 1000) / 1000) + ' unidades';
+            appState.investments.push({
+                id: 'PURCHASE-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+                date: formatDateISO(appState.activeDate || new Date()),
+                concept: `Compra real (reconciliada, ya vendida): ${product.name} (${qtyText})`,
+                amount: coveredRealCost,
+                source,
+                type: 'purchase',
+                productId: product.id,
+                batchId: null,
+                vatApplied: !!vatApplied,
+                timestamp: Date.now()
+            });
+            return coveredRealCost;
+        }
+
         async function confirmReconcileFoundStock() {
             const entries = getPendingAutoSaleEntries(reconcileFsProductId);
             if (entries.length === 0) { closeReconcileFoundStockModal(); return; }
@@ -26453,12 +26678,6 @@
             // dejen de contar este monto como ganancia gratuita, porque ya se registró como
             // gasto real más abajo (cash/bank + Inversión) y contarlo también acá sería
             // duplicar la plata.
-            entries.forEach(entry => {
-                entry.cost = Math.round(realCost * entry.quantity * 100) / 100;
-                entry.reconciled = true;
-                entry.reconciledAsPurchase = true;
-            });
-
             const remainingQty = totalQty - coveredQty;
             const vatApplied = !!document.getElementById('reconcile-fs-vat')?.checked;
             const expiry = document.getElementById('reconcile-fs-expiry')?.value || null;
@@ -26472,29 +26691,7 @@
             product.vatApplied = vatApplied;
             if (newPrice > 0 && newPrice !== product.salePrice) product.salePrice = newPrice;
 
-            // La parte ya cubierta por el/los ajuste(s) automático(s) (coveredQty) no pasa
-            // por applyPurchaseLine porque ese stock ya se sumó (y vendió) antes -- pero la
-            // plata real que costó SÍ hay que registrarla ahora, que es cuando se sabe.
-            const coveredRealCost = Math.round(coveredQty * realCost * 100) / 100;
-            if (coveredRealCost > 0) {
-                if (reconcileFsPaymentSource === 'cash') appState.cash -= coveredRealCost;
-                else appState.bank -= coveredRealCost;
-                if (!appState.invoiceTracking) appState.invoiceTracking = { purchasedWhite: 0, purchasedBlack: 0, soldWhite: 0, soldBlack: 0, soldDebit: 0 };
-                if (reconcileFsInvoiceType === 'white') appState.invoiceTracking.purchasedWhite += coveredRealCost;
-                else appState.invoiceTracking.purchasedBlack += coveredRealCost;
-                appState.investments.push({
-                    id: 'PURCHASE-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
-                    date: formatDateISO(appState.activeDate || new Date()),
-                    concept: `Compra real (reconciliada, ya vendida): ${product.name} (${coveredQty} unidades)`,
-                    amount: coveredRealCost,
-                    source: reconcileFsPaymentSource,
-                    type: 'purchase',
-                    productId: product.id,
-                    batchId: null,
-                    vatApplied: vatApplied,
-                    timestamp: Date.now()
-                });
-            }
+            reconcileAutoSaleEntriesAsPurchase(product, entries, realCost, reconcileFsPaymentSource, reconcileFsInvoiceType, vatApplied);
 
             saveToLocalStorage();
             renderAll();
@@ -31866,13 +32063,14 @@ RESULTADOS:
             const modal = document.getElementById('cloud-backups-modal');
             if (modal) {
                 modal.classList.remove('hidden');
+                modal.classList.add('active');
                 renderCloudBackupsList();
             }
         }
 
         function closeCloudBackupsModal() {
             const modal = document.getElementById('cloud-backups-modal');
-            if (modal) modal.classList.add('hidden');
+            if (modal) { modal.classList.remove('active'); modal.classList.add('hidden'); }
         }
 
         async function renderCloudBackupsList() {
@@ -36386,33 +36584,10 @@ RESULTADOS:
         </div>
     </div>
 
-    <!-- Facturar una comanda olvidada en un día anterior (ver facturarPedidoEnOtroDia) -->
-    <div id="pedido-pastday-modal" class="modal">
-        <div class="bg-white rounded-2xl p-6 max-w-md w-full mx-4">
-            <h3 class="text-xl font-bold mb-1 text-purple-700">📅 Facturar en otro día</h3>
-            <p class="text-sm text-gray-500 mb-4" id="pedido-pastday-info"></p>
-            <label class="block text-sm font-medium text-gray-700 mb-1">Día de la venta</label>
-            <input type="date" id="pedido-pastday-date" class="w-full border rounded-lg px-3 py-2 mb-3" onchange="updatePedidoPastDayNote()">
-            <label class="block text-sm font-medium text-gray-700 mb-1">Cómo se pagó</label>
-            <select id="pedido-pastday-method" class="w-full border rounded-lg px-3 py-2 mb-3" onchange="updatePedidoPastDayNote()">
-                <option value="cash">Efectivo</option>
-                <option value="debit">Tarjeta de débito</option>
-                <option value="transfer">Transferencia</option>
-                <option value="qr">QR</option>
-                <option value="fiado">Fiado</option>
-            </select>
-            <p class="text-xs bg-purple-50 text-purple-800 rounded-lg p-3" id="pedido-pastday-note"></p>
-            <div class="flex gap-2 mt-4">
-                <button onclick="closePedidoPastDayModal()" class="flex-1 bg-gray-200 text-gray-700 py-3 rounded-xl font-bold">Cancelar</button>
-                <button onclick="confirmPedidoPastDay()" class="flex-1 bg-purple-600 hover:bg-purple-700 text-white py-3 rounded-xl font-bold shadow-lg">Facturar</button>
-            </div>
-        </div>
-    </div>
-
     <!-- ==================== SURTIDO DE CARAMELOS POR MONTO ==================== -->
-    <!-- Poné un monto total y elegí varias variedades: reparte la plata en partes
-         iguales entre ellas y calcula cuántos caramelos de cada una salen según
-         el precio de cada una (ver computeCandyMixDistribution). -->
+    <!-- Poné un monto total y elegí varias variedades: da la misma cantidad de
+         caramelos de cada una sin pasarse del monto (ver computeEvenCandyShare y
+         computeCandyMixDistribution). -->
     <div id="candy-mix-modal" class="modal">
         <div class="bg-white rounded-2xl p-6 max-w-lg w-full mx-4 max-h-[90vh] overflow-y-auto">
             <div class="flex justify-between items-start gap-2 mb-1">
@@ -36421,7 +36596,7 @@ RESULTADOS:
                     <i class="fas fa-cog"></i>
                 </button>
             </div>
-            <p class="text-sm text-gray-500 mb-4">Poné cuánta plata quiere gastar el cliente y elegí las variedades -- reparte entre todas y te dice cuántos caramelos de cada una.</p>
+            <p class="text-sm text-gray-500 mb-4">Poné cuánta plata quiere gastar el cliente y elegí las variedades -- te dice cuántos caramelos dar, la misma cantidad de cada una (lo más parejo posible sin pasarse del monto).</p>
 
             <div id="candy-mix-config-panel" class="hidden bg-gray-50 rounded-xl p-3 border mb-4">
                 <p class="text-xs font-bold text-gray-600 uppercase mb-2">Caramelos marcados</p>
@@ -36435,7 +36610,10 @@ RESULTADOS:
             <label class="block text-sm font-medium text-gray-700 mb-1">Monto total</label>
             <input type="number" id="candy-mix-target" class="w-full border-2 border-pink-200 rounded-xl px-4 py-3 text-xl font-bold mb-4" placeholder="$0" min="0" step="1" oninput="renderCandyMixList()">
 
-            <label class="block text-sm font-medium text-gray-700 mb-1">Elegí las variedades (tocá para marcar)</label>
+            <div class="flex justify-between items-center gap-2 mb-1">
+                <label class="block text-sm font-medium text-gray-700">Elegí las variedades (tocá para marcar)</label>
+                <button type="button" id="candy-mix-reset" onclick="resetCandyMixManual()" class="hidden text-xs font-bold text-pink-600 hover:text-pink-800 shrink-0" title="Saca los cambios hechos con + y −">↺ Repartir parejo</button>
+            </div>
             <div id="candy-mix-list" class="space-y-1.5 my-2 max-h-80 overflow-y-auto"></div>
 
             <div class="p-3 bg-pink-50 rounded-xl flex justify-between items-center mb-4">
@@ -36795,7 +36973,7 @@ RESULTADOS:
     </div>
 
     <!-- ==================== ESCANEAR FACTURA (IA) ==================== -->
-    <div id="scan-invoice-modal" class="modal">
+    <div id="scan-invoice-modal" class="modal" data-keep-scroll>
         <div class="relative bg-white rounded-2xl p-6 w-[95vw] max-w-6xl mx-4 max-h-[92vh] overflow-y-auto">
             <div class="flex justify-between items-center mb-1">
                 <h3 class="text-xl font-bold text-indigo-700"><i class="fas fa-file-invoice"></i> Escanear Factura</h3>

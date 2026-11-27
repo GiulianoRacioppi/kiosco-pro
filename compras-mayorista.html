@@ -18,6 +18,22 @@
     body { -webkit-tap-highlight-color: transparent; }
     .card { background: white; border-radius: 1rem; box-shadow: 0 2px 10px rgba(0,0,0,0.08); }
     input[type=number], input[type=text], input[type=date], select { font-size: 16px; } /* evita zoom automático en iOS */
+    #print-area { display: none; }
+    @media print {
+        body { background: white; padding: 0; }
+        body > *:not(#print-area) { display: none !important; }
+        #print-area { display: block; font-family: Arial, sans-serif; font-size: 11pt; color: #000; }
+        #print-area h1 { font-size: 15pt; margin: 0 0 2px; }
+        #print-area h2 { font-size: 12pt; margin: 14px 0 4px; border-bottom: 1px solid #000; }
+        #print-area table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+        #print-area col.c-box { width: 6%; } #print-area col.c-name { width: 40%; } #print-area col.c-qty { width: 8%; }
+        #print-area col.c-cost { width: 12%; } #print-area col.c-sub { width: 14%; } #print-area col.c-note { width: 20%; }
+        #print-area td, #print-area th { border-bottom: 1px solid #ccc; padding: 4px 3px; text-align: left; vertical-align: top; }
+        #print-area .num { text-align: right; white-space: nowrap; }
+        #print-area .box { width: 18px; font-size: 13pt; }
+        #print-area tr { page-break-inside: avoid; }
+        @page { margin: 12mm; }
+    }
 </style>
 </head>
 <body class="bg-gray-50 text-gray-800 pb-24">
@@ -53,6 +69,17 @@
                     <option value="">Todos / sin filtrar</option>
                 </select>
             </div>
+        </div>
+
+        <!-- Lista armada en la PC (sección Compras de la app principal) -->
+        <div id="pc-list-card" class="card p-3 hidden">
+            <div class="flex justify-between items-center mb-1 gap-2">
+                <label class="text-xs font-bold text-gray-500 uppercase">📝 Lista armada en la PC</label>
+                <button onclick="printPcList()" class="bg-gray-800 hover:bg-gray-900 text-white px-3 py-1.5 rounded-lg font-bold text-sm shrink-0">🖨️ Imprimir</button>
+            </div>
+            <p id="pc-list-summary" class="text-[11px] text-gray-400 mb-2"></p>
+            <div id="pc-list" class="space-y-3"></div>
+            <button onclick="addPcListToCart()" class="w-full mt-3 border-2 border-teal-600 text-teal-700 py-2 rounded-xl font-bold text-sm">⬇️ Pasar lo tildado a "Tu lista" para enviarlo al kiosco</button>
         </div>
 
         <!-- Escanear factura -->
@@ -113,6 +140,9 @@
         </button>
     </div>
     </div><!-- /app-content -->
+
+    <!-- Solo se ve al imprimir -->
+    <div id="print-area"></div>
 
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/12.9.0/firebase-app.js";
@@ -251,8 +281,124 @@
 
         async function loadShoppingListSnapshot() {
             const snap = await window.fbGetDoc(window.fbDoc(window.db, 'kioscos', 'shoppingListSnapshot'));
-            suggestedItems = (snap.exists() && Array.isArray(snap.data().data)) ? snap.data().data : [];
+            const data = snap.exists() ? snap.data() : {};
+            suggestedItems = Array.isArray(data.data) ? data.data : [];
+            pcList = Array.isArray(data.myList) ? data.myList : [];
+            pcListUpdatedAt = data.updatedAt || '';
+            renderPcList();
         }
+
+        // ==================== LISTA ARMADA EN LA PC ====================
+        // Se arma en la sección Compras de la PC; acá solo se mira, se tilda (queda guardado
+        // en este celu) y se imprime. Los tildes del celu no vuelven a la PC.
+        let pcList = [];
+        let pcListUpdatedAt = '';
+        function getPcChecks() {
+            try { return JSON.parse(localStorage.getItem('compras-pc-list-checks') || '{}') || {}; } catch (e) { return {}; }
+        }
+        function setPcCheck(id, value) {
+            const checks = getPcChecks();
+            if (value) checks[id] = true; else delete checks[id];
+            // Olvidar los tildes de ítems que ya no están en la lista
+            const ids = new Set(pcList.map(i => i.id));
+            Object.keys(checks).forEach(k => { if (!ids.has(k)) delete checks[k]; });
+            try { localStorage.setItem('compras-pc-list-checks', JSON.stringify(checks)); } catch (e) {}
+            renderPcList();
+        }
+        function isPcItemChecked(item, checks) {
+            return !!item.bought || !!checks[item.id];
+        }
+        function groupPcList() {
+            const groups = new Map();
+            pcList.forEach(i => {
+                const s = i.supplier || 'Sin proveedor';
+                if (!groups.has(s)) groups.set(s, []);
+                groups.get(s).push(i);
+            });
+            return Array.from(groups.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+        }
+        function pcQty(n) {
+            if (n === null || n === undefined) return '-';
+            return fmtNumber(n, Number.isInteger(n) ? 0 : 1);
+        }
+        function renderPcList() {
+            const card = document.getElementById('pc-list-card');
+            if (!card) return;
+            card.classList.toggle('hidden', pcList.length === 0);
+            if (pcList.length === 0) return;
+            const checks = getPcChecks();
+            const total = pcList.reduce((s, i) => s + (i.qty || 0) * (i.cost || 0), 0);
+            const pending = pcList.filter(i => !isPcItemChecked(i, checks)).reduce((s, i) => s + (i.qty || 0) * (i.cost || 0), 0);
+            document.getElementById('pc-list-summary').textContent =
+                `${pcList.length} productos · Total $${formatMoney(total, 0)} · Falta $${formatMoney(pending, 0)}` +
+                (pcListUpdatedAt ? ` · al ${new Date(pcListUpdatedAt).toLocaleString('es-AR')}` : '');
+            document.getElementById('pc-list').innerHTML = groupPcList().map(([supplier, items]) => {
+                const sub = items.reduce((s, i) => s + (i.qty || 0) * (i.cost || 0), 0);
+                return `
+                <div>
+                    <div class="flex justify-between text-xs font-bold text-teal-700 uppercase border-b pb-1 mb-1"><span>${escapeHtml(supplier)}</span><span>$${formatMoney(sub, 0)}</span></div>
+                    ${items.map(i => {
+                        const on = isPcItemChecked(i, checks);
+                        return `
+                        <label class="flex items-start gap-2 py-1.5 border-b border-gray-100 ${on ? 'opacity-50' : ''}">
+                            <input type="checkbox" ${on ? 'checked' : ''} ${i.bought ? 'disabled' : ''} onchange="setPcCheck('${i.id}', this.checked)" class="w-5 h-5 mt-0.5 accent-teal-600 shrink-0">
+                            <span class="flex-1 min-w-0">
+                                <span class="block text-sm font-medium ${on ? 'line-through' : ''}">${escapeHtml(i.productName)}</span>
+                                <span class="block text-[11px] text-gray-400">sug. ${pcQty(i.suggestedQty)} · stock ${pcQty(i.currentStock)}${i.note ? ' · 📝 ' + escapeHtml(i.note) : ''}</span>
+                            </span>
+                            <span class="text-right shrink-0">
+                                <span class="block text-sm font-bold">${pcQty(i.qty)} u.</span>
+                                <span class="block text-[11px] text-gray-400">$${formatMoney((i.qty || 0) * (i.cost || 0), 0)}</span>
+                            </span>
+                        </label>`;
+                    }).join('')}
+                </div>`;
+            }).join('');
+        }
+        function printPcList() {
+            if (pcList.length === 0) return;
+            const total = pcList.reduce((s, i) => s + (i.qty || 0) * (i.cost || 0), 0);
+            const html = `
+                <h1>Lista de compra</h1>
+                <div>${new Date().toLocaleDateString('es-AR')} · ${pcList.length} productos · Total estimado $${formatMoney(total, 0)}</div>
+                ${groupPcList().map(([supplier, items]) => {
+                    const sub = items.reduce((s, i) => s + (i.qty || 0) * (i.cost || 0), 0);
+                    return `
+                    <h2>${escapeHtml(supplier)} — $${formatMoney(sub, 0)}</h2>
+                    <table>
+                        <colgroup><col class="c-box"><col class="c-name"><col class="c-qty"><col class="c-cost"><col class="c-sub"><col class="c-note"></colgroup>
+                        <tr><th class="box"></th><th>Producto</th><th class="num">Cant.</th><th class="num">Costo</th><th class="num">Subtotal</th><th>Nota</th></tr>
+                        ${items.map(i => `
+                        <tr>
+                            <td class="box">☐</td>
+                            <td>${escapeHtml(i.productName)}<br><small>stock ${pcQty(i.currentStock)} · sug. ${pcQty(i.suggestedQty)}</small></td>
+                            <td class="num"><b>${pcQty(i.qty)}</b></td>
+                            <td class="num">$${formatMoney(i.cost || 0, 0)}</td>
+                            <td class="num">$${formatMoney((i.qty || 0) * (i.cost || 0), 0)}</td>
+                            <td>${escapeHtml(i.note || '')}</td>
+                        </tr>`).join('')}
+                    </table>`;
+                }).join('')}`;
+            document.getElementById('print-area').innerHTML = html;
+            window.print();
+        }
+        function addPcListToCart() {
+            const checks = getPcChecks();
+            const picked = pcList.filter(i => checks[i.id] && !i.bought);
+            if (picked.length === 0) { alert('Tildá primero lo que compraste.'); return; }
+            const already = new Set(cartItems.map(c => c.productId));
+            let added = 0;
+            picked.forEach(i => {
+                if (already.has(i.productId)) return;
+                addToCart({ productId: i.productId, productName: i.productName, qty: i.qty, cost: i.cost, supplier: i.supplier });
+                added++;
+            });
+            statusText(added ? `Pasaste ${added} producto(s) a "Tu lista": revisá precio y vencimiento y enviá.` : 'Ya estaban todos en "Tu lista"');
+            document.getElementById('cart-list').scrollIntoView({ behavior: 'smooth' });
+        }
+        window.setPcCheck = setPcCheck;
+        window.printPcList = printPcList;
+        window.addPcListToCart = addPcListToCart;
 
         async function loadInventory() {
             const chunkCounts = (window._mainDoc && window._mainDoc.chunkCounts) || {};

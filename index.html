@@ -297,6 +297,10 @@
             background: #fff;
         }
         .modal-sticky-foot.has-more { box-shadow: 0 -8px 8px -8px rgba(0, 0, 0, 0.2); }
+        .modal-sticky-with-foot {
+            position: sticky;
+            z-index: 15;
+        }
         .modal-x-btn {
             flex-shrink: 0;
             color: #9ca3af;
@@ -1120,9 +1124,10 @@
                 <span id="restock-badge" class="ml-auto bg-orange-500 text-white text-xs rounded-full px-1.5 hidden text-[10px]">0</span>
             </button>
 
-            <!-- COMPRA MAYORISTA: cargar una compra grande con vencimientos reales -->
-            <button onclick="showSection('wholesale-purchase')" class="nav-btn w-full text-left px-3 py-2 rounded-xl hover:bg-purple-50 transition flex items-center gap-2 text-gray-600 text-sm" data-section="wholesale-purchase">
-                <i class="fas fa-truck-loading w-4 text-xs"></i> Compra Mayorista
+            <!-- COMPRAS: sugerido + lista armada a mano (se manda al celu). Reemplaza a Compra Mayorista en el menú -->
+            <button onclick="showSection('compras')" class="nav-btn w-full text-left px-3 py-2 rounded-xl hover:bg-purple-50 transition flex items-center gap-2 text-gray-600 text-sm" data-section="compras">
+                <i class="fas fa-cart-shopping w-4 text-xs"></i> Compras
+                <span id="compras-list-badge" class="ml-auto bg-orange-500 text-white text-xs rounded-full px-1.5 hidden text-[10px]">0</span>
             </button>
 
             <!-- REVISAR COMPRAS DEL CELULAR: cola de compras cargadas desde la app aparte -->
@@ -2336,6 +2341,56 @@
                     <button onclick="confirmWholesalePurchase()" class="bg-orange-600 hover:bg-orange-700 text-white px-6 py-3 rounded-xl font-bold shadow-lg">
                         <i class="fas fa-check-circle"></i> Confirmar Compras Cargadas
                     </button>
+                </div>
+            </div>
+        </div>
+
+        <!-- Compras: sugerido (automático) + lista de compra (manual, se manda al celu) -->
+        <div id="compras" class="section hidden space-y-4 fade-in">
+            <div>
+                <h2 class="text-2xl font-bold text-gray-800 flex items-center gap-2">
+                    <i class="fas fa-cart-shopping text-orange-600"></i> Compras
+                </h2>
+                <p class="text-sm text-gray-500">El sugerido es solo de referencia: la lista la armás vos. Lo que armes acá aparece en la app de Compras del celu (y desde ahí la podés imprimir).</p>
+            </div>
+            <div class="flex gap-2">
+                <button id="compras-tab-btn-sugerido" onclick="setComprasTab('sugerido')" class="flex-1 sm:flex-none px-4 py-2 rounded-xl font-bold text-sm">💡 Sugerido</button>
+                <button id="compras-tab-btn-lista" onclick="setComprasTab('lista')" class="flex-1 sm:flex-none px-4 py-2 rounded-xl font-bold text-sm">📝 Lista de compra <span id="compras-tab-count"></span></button>
+            </div>
+
+            <div id="compras-tab-sugerido" class="space-y-3">
+                <div class="bg-white rounded-2xl shadow p-3 flex flex-wrap items-center gap-3">
+                    <label class="text-sm text-gray-700 flex items-center gap-2">Días objetivo
+                        <input id="compras-target-days" type="number" min="1" step="1" class="w-16 border rounded-lg px-2 py-1 text-right" onchange="saveComprasTargetDays(this.value)">
+                    </label>
+                    <label class="text-sm text-gray-700 flex items-center gap-2">Proveedor
+                        <select id="compras-sug-supplier" onchange="renderComprasSugerido()" class="border rounded-lg px-2 py-1 max-w-[12rem]"></select>
+                    </label>
+                    <button onclick="addAllUrgentToComprasList()" class="sm:ml-auto bg-red-600 hover:bg-red-700 text-white px-3 py-2 rounded-xl font-bold text-sm">+ Agregar todos los urgentes</button>
+                    <p id="compras-sug-info" class="w-full text-xs text-gray-400"></p>
+                </div>
+                <div id="compras-sug-list" class="space-y-4"></div>
+            </div>
+
+            <div id="compras-tab-lista" class="space-y-3 hidden">
+                <div class="bg-white rounded-2xl shadow p-3 relative">
+                    <input id="compras-search" type="text" autocomplete="off" placeholder="🔍 Buscar producto para agregar..." oninput="renderComprasSearch()" class="w-full border-2 border-orange-200 rounded-xl px-3 py-2">
+                    <div id="compras-search-results" class="mt-2 space-y-1 max-h-72 overflow-y-auto"></div>
+                </div>
+                <div id="compras-list" class="space-y-4"></div>
+                <div class="bg-white rounded-2xl shadow p-3 space-y-2">
+                    <div id="compras-totals" class="text-sm"></div>
+                    <div class="flex flex-wrap items-center gap-2">
+                        <label class="text-sm text-gray-700 flex items-center gap-2">Pagar con
+                            <select id="compras-payment-source" class="border rounded-lg px-2 py-1">
+                                <option value="cash">💵 Caja</option>
+                                <option value="bank">🏦 Cuenta</option>
+                            </select>
+                        </label>
+                        <button onclick="clearBoughtComprasItems()" class="flex-1 sm:flex-none bg-gray-100 hover:bg-gray-200 text-gray-700 px-3 py-2 rounded-xl font-bold text-sm">🧹 Vaciar comprados</button>
+                        <button onclick="loadComprasToStock()" class="flex-1 sm:flex-none bg-orange-600 hover:bg-orange-700 text-white px-3 py-2 rounded-xl font-bold text-sm">📦 Cargar al stock (tildados)</button>
+                    </div>
+                    <p id="compras-sync-note" class="text-xs text-gray-400"></p>
                 </div>
             </div>
         </div>
@@ -4989,6 +5044,7 @@
                 modal.dataset.enhanced = '1';
                 let head = null;
                 let foot = null;
+                let withFoot = []; // fijos justo arriba de los botones (data-sticky-with-foot)
                 if (box.classList.contains('overflow-y-auto')) {
                     const boxStyle = getComputedStyle(box);
                     const padTop = boxStyle.paddingTop;
@@ -5057,15 +5113,26 @@
                         foot.style.paddingBottom = padBottom;
                         foot.classList.add('modal-sticky-foot');
                         box.style.paddingBottom = '0';
+                        // Lo que tiene que verse siempre junto a los botones (ej: el total del surtido
+                        // de caramelos) queda fijo justo arriba; su margen de abajo pasa a la fila
+                        withFoot = Array.from(box.querySelectorAll('[data-sticky-with-foot]'));
+                        withFoot.forEach(el => {
+                            const mb = parseFloat(getComputedStyle(el).marginBottom) || 0;
+                            el.style.marginBottom = '0';
+                            foot.style.paddingTop = Math.max(parseFloat(foot.style.paddingTop) || 0, mb) + 'px';
+                            el.classList.add('modal-sticky-with-foot');
+                        });
                     }
                 }
 
                 const update = () => {
                     if (head) head.classList.toggle('is-scrolled', box.scrollTop > 2);
                     if (foot) foot.classList.toggle('has-more', box.scrollTop + box.clientHeight < box.scrollHeight - 2);
-                    // Al enfocar un campo, que no quede tapado por el título o los botones fijos
+                    let bottom = foot ? foot.offsetHeight : 0;
+                    withFoot.slice().reverse().forEach(el => { el.style.bottom = bottom + 'px'; bottom += el.offsetHeight; });
+                    // Al enfocar un campo, que no quede tapado por el título o lo fijo de abajo
                     if (head) box.style.scrollPaddingTop = head.offsetHeight + 'px';
-                    if (foot) box.style.scrollPaddingBottom = foot.offsetHeight + 'px';
+                    if (foot) box.style.scrollPaddingBottom = bottom + 'px';
                 };
                 if (head || foot) {
                     box.addEventListener('scroll', update, { passive: true });
@@ -5558,6 +5625,7 @@
                 'sales-calendar': 'Historial de Ventas',
                 'inventory': 'Gestión de Inventario',
                 'wholesale-purchase': 'Compra Mayorista',
+                'compras': 'Compras',
                 'purchase-review': 'Revisar Compras del Celular',
                 'cashflow': 'Finanzas',
                 'analysis': 'Análisis',
@@ -5607,6 +5675,9 @@
             }
             if (sectionId === 'wholesale-purchase') {
                 renderWholesalePurchase();
+            }
+            if (sectionId === 'compras') {
+                renderCompras();
             }
             if (sectionId === 'purchase-review') {
                 loadPurchaseReviewItems();
@@ -7288,22 +7359,37 @@
             const distById = new Map(distribution.map(d => [d.product.id, d]));
             const selectedIds = new Set(candyMixProducts.map(p => p.id));
 
+            // El nombre va completo (antes se cortaba: "caramelos butt..."). En las elegidas, el
+            // precio y la cantidad van en un segundo renglón para dejarle lugar. Tocar el nombre
+            // también marca/desmarca.
             container.innerHTML = allCandies.map(p => {
                 const isSelected = selectedIds.has(p.id);
                 const d = distById.get(p.id);
+                const nameLabel = `
+                    <label class="flex items-start gap-2 flex-1 min-w-0 cursor-pointer">
+                        <input type="checkbox" class="mt-0.5 shrink-0" ${isSelected ? 'checked' : ''} onchange="toggleCandyMixSelection('${p.id}', this.checked)">
+                        <span class="font-medium text-gray-800 break-words min-w-0">${escapeHtml(p.name)}</span>
+                    </label>`;
+                const priceInput = `<label class="flex items-center gap-1 text-xs text-gray-500 shrink-0" title="Precio de UN caramelo">$<input type="number" min="0" step="1" value="${getCandyUnitPrice(p)}" class="w-16 border rounded px-1 py-0.5 text-right text-gray-800" onchange="setCandyUnitPrice('${p.id}', this.value)" onclick="event.stopPropagation()"> c/u</label>`;
+                if (!isSelected) {
+                    return `
+                <div class="flex items-center gap-2 bg-gray-50 rounded-lg p-2 border text-sm">
+                    ${nameLabel}
+                    ${priceInput}
+                </div>`;
+                }
                 return `
-                <div class="flex items-center gap-2 bg-gray-50 rounded-lg p-2 border text-sm ${isSelected ? 'border-pink-300' : ''}">
-                    <input type="checkbox" ${isSelected ? 'checked' : ''} onchange="toggleCandyMixSelection('${p.id}', this.checked)">
-                    <span class="flex-1 font-medium text-gray-800 truncate min-w-0">${escapeHtml(p.name)}</span>
-                    <label class="flex items-center gap-1 text-xs text-gray-500 shrink-0" title="Precio de UN caramelo">$<input type="number" min="0" step="1" value="${getCandyUnitPrice(p)}" class="w-16 border rounded px-1 py-0.5 text-right text-gray-800" onchange="setCandyUnitPrice('${p.id}', this.value)" onclick="event.stopPropagation()"> c/u</label>
-                    ${isSelected ? `
+                <div class="bg-gray-50 rounded-lg p-2 border border-pink-300 text-sm">
+                    ${nameLabel}
+                    <div class="flex items-center justify-between gap-2 mt-1.5 pl-6">
+                        ${priceInput}
                         <div class="flex items-center gap-1">
                             <button type="button" onclick="adjustCandyMixManualQty('${p.id}', -1)" class="w-6 h-6 rounded-full bg-gray-200 hover:bg-gray-300 flex items-center justify-center text-xs font-bold">−</button>
                             <span class="font-bold text-pink-700 w-8 text-center">${d.qty}</span>
                             <button type="button" onclick="adjustCandyMixManualQty('${p.id}', 1)" class="w-6 h-6 rounded-full bg-gray-200 hover:bg-gray-300 flex items-center justify-center text-xs font-bold">+</button>
                         </div>
                         <span class="text-xs text-gray-500 w-16 text-right">$${formatMoney(d.subtotal)}</span>
-                    ` : ''}
+                    </div>
                 </div>`;
             }).join('');
 
@@ -20070,7 +20156,7 @@
         }
 
         async function deleteInvestment(investmentId, dateStr) {
-            if (!(await showConfirmModal('¿Estás seguro de que deseas eliminar esta inversión? Se devolverá el dinero y se ajustará el stock del producto.'))) return;
+            if (!(await showConfirmModal('¿Estás seguro de que deseas eliminar esta inversión? Se devolverá el dinero y se sacará el stock de esta compra. El producto sigue en el inventario.'))) return;
 
             const investmentIndex = appState.investments.findIndex(i => i.id === investmentId);
             if (investmentIndex === -1) return;
@@ -20101,7 +20187,6 @@
             }
 
             // Buscar el producto y reducir el stock del lote correspondiente
-            let productRemoved = false;
             if (investment.productId) {
                 const productIndex = appState.inventory.findIndex(p => p.id === investment.productId);
                 if (productIndex !== -1) {
@@ -20140,17 +20225,8 @@
                         recordStockMovement(product.id, -removedBatchStock, 'purchase-deleted', investment.id, 'Compra eliminada');
                     }
                     
-                    // Si es una compra inicial (purchase) y el producto no tiene ventas ni stock, eliminarlo
-                    if (investment.type === 'purchase' && product.stock <= 0) {
-                        const hasSales = appState.sales.some(s => s.items && s.items.some(i => i.productId === product.id));
-                        if (!hasSales) {
-                            appState.inventory.splice(productIndex, 1);
-                            productRemoved = true;
-                            // Registrar en deletedProductIds para evitar que vuelva por sync
-                            if (!appState.deletedProductIds) appState.deletedProductIds = [];
-                            appState.deletedProductIds.push({ id: product.id, deletedAt: Date.now() });
-                        }
-                    }
+                    // El producto NUNCA se borra al eliminar su compra (a pedido de Giuliano, nov 2026):
+                    // queda en el inventario aunque quede en 0 y sin ventas. Para borrarlo, Eliminar producto.
                 }
             }
 
@@ -20177,7 +20253,7 @@
                 showDayTab('investments');
             }
             
-            showNotification(productRemoved ? 'Compra eliminada: producto y dinero revertidos' : 'Inversión eliminada correctamente', 'success');
+            showNotification(investment.productId ? 'Compra eliminada: se devolvió la plata y el producto sigue en el inventario' : 'Inversión eliminada correctamente', 'success');
         }
 
         function editSale(saleId) {
@@ -29485,6 +29561,428 @@ No alcanza para todo: "Con la plata de hoy" es lo que conviene comprar primero (
             renderWholesalePurchase();
         }
 
+        // ==================== COMPRAS (sugerido + lista de compra) ====================
+        // El sugerido es solo referencia; la lista (appState.shoppingList) la arma Giuliano en
+        // la PC. Se guarda en kioscopro-data como cualquier campo de appState y viaja al celu
+        // dentro del doc kioscos/shoppingListSnapshot (campo myList), que lee compras-mayorista.html.
+        // No está en el sync map a propósito: smartMergeArrays nunca borra y lo sacado volvería.
+        // Ítem: { id, productId, productName, supplier, qty, cost, bought, note, addedAt }
+        let comprasTab = 'sugerido';
+        let comprasDemandCache = { key: null, byProduct: new Map() };
+
+        function getComprasTargetDays() {
+            const d = parseInt(appState.comprasSettings && appState.comprasSettings.targetDays);
+            return d > 0 ? d : 14;
+        }
+        function saveComprasTargetDays(value) {
+            const d = parseInt(value);
+            if (!(d > 0)) { showNotification('Días inválidos', 'error'); renderComprasSugerido(); return; }
+            appState.comprasSettings = { ...(appState.comprasSettings || {}), targetDays: d };
+            saveToLocalStorage(false);
+            renderComprasSugerido();
+        }
+        function getComprasList() {
+            if (!Array.isArray(appState.shoppingList)) appState.shoppingList = [];
+            return appState.shoppingList;
+        }
+        function saveComprasList() {
+            // triggerSync: en el principal, así el celu recibe la lista nueva
+            saveToLocalStorage(true);
+            updateComprasBadge();
+        }
+        function updateComprasBadge() {
+            const pending = getComprasList().filter(i => !i.bought).length;
+            const badge = document.getElementById('compras-list-badge');
+            if (badge) { badge.textContent = pending; badge.classList.toggle('hidden', pending === 0); }
+            const tabCount = document.getElementById('compras-tab-count');
+            if (tabCount) tabCount.textContent = getComprasList().length ? '(' + getComprasList().length + ')' : '';
+        }
+
+        // Venta por día con stock (misma lógica que la lista de compras de Reponer: sale del libro de
+        // stock, incluye lo usado como ingrediente y no cuenta días cerrados ni días sin stock).
+        // Últimas 4 semanas y última semana, hasta ayer (hoy está a medias).
+        function getComprasDemand(productId) {
+            const ledger = appState.stockLedger || [];
+            const now = new Date();
+            const dayISO = (back) => formatDateISO(new Date(now.getFullYear(), now.getMonth(), now.getDate() - back));
+            const to = dayISO(1);
+            const key = to + '|' + ledger.length + '|' + (ledger.length ? ledger[ledger.length - 1].timestamp : 0);
+            if (comprasDemandCache.key !== key) {
+                const moves = new Map();
+                ledger.forEach(m => {
+                    if (!m || !m.productId) return;
+                    if (!moves.has(m.productId)) moves.set(m.productId, []);
+                    moves.get(m.productId).push(m);
+                });
+                const from28 = dayISO(28), from7 = dayISO(7);
+                const byProduct = new Map();
+                moves.forEach((list, id) => byProduct.set(id, {
+                    month: computeStockDayDemand({ movements: list, from: from28, to, isOpenDow: isOpenDay }),
+                    week: computeStockDayDemand({ movements: list, from: from7, to, isOpenDow: isOpenDay })
+                }));
+                comprasDemandCache = { key, byProduct };
+            }
+            return comprasDemandCache.byProduct.get(productId) || null;
+        }
+
+        function getComprasProductSuggestion(product) {
+            const days = getComprasTargetDays();
+            const safety = getRotationSettings().safetyPct;
+            const dem = getComprasDemand(product.id);
+            const daily = dem && dem.month ? dem.month.demandDaily : 0;
+            const week = dem && dem.week ? dem.week : null;
+            const stock = getProductStock(product);
+            const suggested = Math.max(0, Math.ceil(daily * days * (1 + safety / 100) - stock - 1e-9));
+            const daysLeft = daily > 0 ? Math.max(0, stock) / daily : Infinity;
+            let trend = 0;
+            if (daily > 0 && week && week.stockDays > 0) {
+                const ratio = week.demandDaily / daily;
+                if (ratio > 1.3) trend = 1;
+                else if (ratio < 0.7) trend = -1;
+            }
+            return { daily, weekSold: week ? Math.max(0, week.sold) : 0, weekDaily: week ? week.demandDaily : 0, trend, stock, daysLeft, suggested, urgent: daysLeft <= 3 };
+        }
+
+        function computeComprasSuggestions() {
+            const rows = [];
+            getActiveInventory().forEach(p => {
+                if (!p || !p.id || p.isComposite) return;
+                const s = getComprasProductSuggestion(p);
+                if (s.suggested > 0) rows.push({ product: p, supplier: getSupplierName(p), ...s });
+            });
+            return rows;
+        }
+
+        function comprasQtyText(n) {
+            return fmtNumber(n, Number.isInteger(n) ? 0 : 1);
+        }
+        function comprasDaysText(d) {
+            if (!isFinite(d)) return '—';
+            return d < 10 ? fmtNumber(d, 1) : fmtNumber(d, 0);
+        }
+
+        // Agrupa por proveedor; dentro, lo más urgente primero; los grupos, por su ítem más urgente.
+        function groupComprasBySupplier(rows, urgencyOf) {
+            const groups = new Map();
+            rows.forEach(r => {
+                if (!groups.has(r.supplier)) groups.set(r.supplier, []);
+                groups.get(r.supplier).push(r);
+            });
+            const list = Array.from(groups.entries()).map(([supplier, items]) => {
+                items.sort((a, b) => urgencyOf(a) - urgencyOf(b));
+                return { supplier, items, top: urgencyOf(items[0]) };
+            });
+            list.sort((a, b) => a.top - b.top || a.supplier.localeCompare(b.supplier));
+            return list;
+        }
+
+        function renderCompras() {
+            setComprasTab(comprasTab);
+        }
+        function setComprasTab(tab) {
+            comprasTab = tab === 'lista' ? 'lista' : 'sugerido';
+            ['sugerido', 'lista'].forEach(t => {
+                const panel = document.getElementById('compras-tab-' + t);
+                const btn = document.getElementById('compras-tab-btn-' + t);
+                const on = t === comprasTab;
+                if (panel) panel.classList.toggle('hidden', !on);
+                if (btn) btn.className = 'flex-1 sm:flex-none px-4 py-2 rounded-xl font-bold text-sm ' + (on ? 'bg-orange-600 text-white shadow' : 'bg-white text-gray-600 shadow');
+            });
+            if (comprasTab === 'sugerido') renderComprasSugerido(); else renderComprasList();
+            updateComprasBadge();
+        }
+
+        function renderComprasSugerido() {
+            const daysInput = document.getElementById('compras-target-days');
+            if (daysInput && document.activeElement !== daysInput) daysInput.value = getComprasTargetDays();
+            const rows = computeComprasSuggestions();
+            const sel = document.getElementById('compras-sug-supplier');
+            const current = sel ? sel.value : '';
+            const supplierNames = Array.from(new Set(rows.map(r => r.supplier))).sort((a, b) => a.localeCompare(b));
+            if (sel) {
+                sel.innerHTML = '<option value="">Todos</option>' + supplierNames.map(n => `<option value="${escapeHtml(n)}" ${n === current ? 'selected' : ''}>${escapeHtml(n)}</option>`).join('');
+            }
+            const filter = sel ? sel.value : '';
+            const shown = filter ? rows.filter(r => r.supplier === filter) : rows;
+            const info = document.getElementById('compras-sug-info');
+            if (info) info.textContent = `Sugerido = venta por día con stock (últimas 4 semanas, sin días cerrados) × ${getComprasTargetDays()} días × (1 + ${getRotationSettings().safetyPct}% de margen) − stock. En rojo: alcanza para 3 días o menos.`;
+            const container = document.getElementById('compras-sug-list');
+            if (!container) return;
+            if (shown.length === 0) {
+                container.innerHTML = '<div class="bg-white rounded-2xl shadow p-8 text-center text-gray-400"><i class="fas fa-check-circle text-4xl mb-2"></i><br>No hay nada para sugerir</div>';
+                return;
+            }
+            const inList = new Set(getComprasList().map(i => i.productId));
+            container.innerHTML = groupComprasBySupplier(shown, r => r.daysLeft).map(g => `
+                <div class="bg-white rounded-2xl shadow overflow-hidden">
+                    <div class="bg-orange-50 px-3 py-2 font-bold text-orange-800 text-sm flex justify-between"><span>${escapeHtml(g.supplier)}</span><span class="text-orange-500 font-medium">${g.items.length}</span></div>
+                    ${g.items.map(r => {
+                        const arrow = r.trend > 0 ? '<span class="text-green-600 font-bold" title="Vendió más de 30% arriba del promedio">↑</span>' : r.trend < 0 ? '<span class="text-blue-600 font-bold" title="Vendió más de 30% abajo del promedio">↓</span>' : '';
+                        const already = inList.has(r.product.id);
+                        return `
+                        <div class="px-3 py-2 border-t flex flex-wrap items-center gap-x-4 gap-y-1 ${r.urgent ? 'bg-red-50' : ''}">
+                            <div class="flex-1 min-w-[10rem]">
+                                <p class="font-medium ${r.urgent ? 'text-red-700' : 'text-gray-900'}">${escapeHtml(r.product.name)}</p>
+                                <p class="text-xs text-gray-500">Venta/día: <b>${comprasQtyText(Math.round(r.daily * 10) / 10)}</b> · Últ. semana: <b>${comprasQtyText(r.weekSold)}</b> ${arrow} · Stock: <b>${comprasQtyText(r.stock)}</b> · <span class="${r.urgent ? 'text-red-600 font-bold' : ''}">Días: ${comprasDaysText(r.daysLeft)}</span></p>
+                            </div>
+                            <div class="flex items-center gap-2 ml-auto">
+                                <span class="text-sm font-bold ${r.urgent ? 'text-red-700' : 'text-orange-700'}">${comprasQtyText(r.suggested)} u.</span>
+                                ${already
+                                    ? '<span class="text-xs text-green-600 font-bold px-2 py-1">✓ En la lista</span>'
+                                    : `<button onclick="addSuggestedToComprasList('${r.product.id}')" class="bg-orange-600 hover:bg-orange-700 text-white px-3 py-1.5 rounded-lg font-bold text-sm">+ Agregar</button>`}
+                            </div>
+                        </div>`;
+                    }).join('')}
+                </div>`).join('');
+        }
+
+        // Devuelve false (y avisa) si el producto ya está en la lista: nunca se duplica.
+        function addToComprasList(productId, qty, silent) {
+            const product = (appState.inventory || []).find(p => p.id === productId);
+            if (!product) return false;
+            const list = getComprasList();
+            if (list.some(i => i.productId === productId)) {
+                if (!silent) showNotification(`"${escapeHtml(product.name)}" ya está en la lista`, 'warning');
+                return false;
+            }
+            list.push({
+                id: 'SL-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+                productId,
+                productName: product.name,
+                supplier: getSupplierName(product),
+                qty: Math.max(0, qty || 0),
+                cost: product.cost || 0,
+                bought: false,
+                note: '',
+                addedAt: Date.now()
+            });
+            return true;
+        }
+        function addSuggestedToComprasList(productId) {
+            const product = (appState.inventory || []).find(p => p.id === productId);
+            if (!product) return;
+            if (addToComprasList(productId, getComprasProductSuggestion(product).suggested || 1)) {
+                saveComprasList();
+                showNotification(`Agregado: ${escapeHtml(product.name)}`, 'success', 1500);
+            }
+            renderComprasSugerido();
+        }
+        function addAllUrgentToComprasList() {
+            const filter = (document.getElementById('compras-sug-supplier') || {}).value || '';
+            const urgent = computeComprasSuggestions().filter(r => r.urgent && (!filter || r.supplier === filter));
+            if (urgent.length === 0) { showNotification('No hay urgentes', 'info'); return; }
+            let added = 0, skipped = 0;
+            urgent.forEach(r => { if (addToComprasList(r.product.id, r.suggested, true)) added++; else skipped++; });
+            if (added) saveComprasList();
+            showNotification(`Agregados ${added} urgente${added === 1 ? '' : 's'}${skipped ? ` · ${skipped} ya estaba${skipped === 1 ? '' : 'n'} en la lista` : ''}`, added ? 'success' : 'warning');
+            renderComprasSugerido();
+        }
+
+        function renderComprasSearch() {
+            const input = document.getElementById('compras-search');
+            const container = document.getElementById('compras-search-results');
+            if (!input || !container) return;
+            const q = normalizeText(input.value.trim());
+            if (!q) { container.innerHTML = ''; return; }
+            const inList = new Set(getComprasList().map(i => i.productId));
+            const matches = getActiveInventory()
+                .filter(p => p && p.id && !p.isComposite && normalizeText(p.name || '').includes(q))
+                .sort((a, b) => (a.name || '').localeCompare(b.name || ''))
+                .slice(0, 15);
+            if (matches.length === 0) { container.innerHTML = '<p class="text-center text-gray-400 py-2 text-sm">Sin resultados</p>'; return; }
+            container.innerHTML = matches.map(p => {
+                const s = getComprasProductSuggestion(p);
+                return `
+                <div class="flex justify-between items-center gap-2 p-2 border rounded-lg">
+                    <div class="flex-1 min-w-0">
+                        <p class="font-medium text-sm truncate">${escapeHtml(p.name)}</p>
+                        <p class="text-[11px] text-gray-400">${escapeHtml(getSupplierName(p))} · Stock: ${comprasQtyText(s.stock)} · Sugerido: ${comprasQtyText(s.suggested)} · $${formatMoney(p.cost || 0)}</p>
+                    </div>
+                    ${inList.has(p.id)
+                        ? '<span class="text-xs text-green-600 font-bold shrink-0">✓ En la lista</span>'
+                        : `<button onclick="addSearchedToComprasList('${p.id}')" class="bg-orange-600 hover:bg-orange-700 text-white px-3 py-1.5 rounded-lg font-bold text-sm shrink-0">+ Agregar</button>`}
+                </div>`;
+            }).join('');
+        }
+        function addSearchedToComprasList(productId) {
+            const product = (appState.inventory || []).find(p => p.id === productId);
+            if (!product) return;
+            if (addToComprasList(productId, getComprasProductSuggestion(product).suggested || 1)) {
+                saveComprasList();
+                const input = document.getElementById('compras-search');
+                if (input) { input.value = ''; input.focus(); }
+            }
+            renderComprasSearch();
+            renderComprasList();
+        }
+
+        function renderComprasList() {
+            const container = document.getElementById('compras-list');
+            if (!container) return;
+            const list = getComprasList();
+            const byId = new Map((appState.inventory || []).map(p => [p.id, p]));
+            const rows = list.map(item => {
+                const product = byId.get(item.productId);
+                return { item, product, supplier: product ? getSupplierName(product) : (item.supplier || 'Sin proveedor') };
+            });
+            if (rows.length === 0) {
+                container.innerHTML = '<div class="bg-white rounded-2xl shadow p-8 text-center text-gray-400"><i class="fas fa-list text-4xl mb-2"></i><br>La lista está vacía. Agregá desde el Sugerido o con el buscador.</div>';
+            } else {
+                const groups = groupComprasBySupplier(rows, r => r.item.bought ? 1 : 0);
+                groups.sort((a, b) => a.supplier.localeCompare(b.supplier));
+                container.innerHTML = groups.map(g => {
+                    const subtotal = g.items.reduce((s, r) => s + (r.item.qty || 0) * (r.item.cost || 0), 0);
+                    return `
+                    <div class="bg-white rounded-2xl shadow overflow-hidden">
+                        <div class="bg-orange-50 px-3 py-2 font-bold text-orange-800 text-sm flex justify-between"><span>${escapeHtml(g.supplier)}</span><span>$${formatMoney(subtotal)}</span></div>
+                        ${g.items.map(r => renderComprasListRow(r.item, r.product)).join('')}
+                    </div>`;
+                }).join('');
+            }
+            renderComprasTotals();
+            const note = document.getElementById('compras-sync-note');
+            if (note) note.textContent = isMasterDevice()
+                ? '📱 La lista se manda sola a la app Compras del celu (ahí la podés imprimir). Cargar al stock suma lo tildado, actualiza el costo y registra la compra con la fecha de hoy.'
+                : '⚠️ Este dispositivo no es el principal: lo que armes acá no llega a la nube. Armá la lista en la PC.';
+        }
+
+        function renderComprasListRow(item, product) {
+            const id = item.id;
+            const s = product ? getComprasProductSuggestion(product) : null;
+            const info = s ? `sug. ${comprasQtyText(s.suggested)} · stock ${comprasQtyText(s.stock)}` : 'producto borrado';
+            return `
+            <div class="px-3 py-2 border-t ${item.bought ? 'bg-green-50' : ''}">
+                <div class="flex items-center gap-2">
+                    <input type="checkbox" ${item.bought ? 'checked' : ''} onchange="updateComprasItem('${id}', 'bought', this.checked)" class="w-5 h-5 accent-green-600 shrink-0" title="Comprado">
+                    <p class="flex-1 min-w-0 font-medium ${item.bought ? 'line-through text-gray-400' : 'text-gray-900'}">${escapeHtml(product ? product.name : item.productName)}</p>
+                    <button onclick="removeComprasItem('${id}')" class="text-gray-400 hover:text-red-600 px-2 shrink-0" title="Borrar"><i class="fas fa-trash"></i></button>
+                </div>
+                <div class="flex flex-wrap items-center gap-x-3 gap-y-2 mt-1 pl-7">
+                    <div class="flex items-center gap-1">
+                        <button onclick="stepComprasQty('${id}', -1)" class="w-8 h-8 rounded-lg bg-gray-100 hover:bg-gray-200 font-bold">−</button>
+                        <input type="number" min="0" step="any" value="${item.qty}" onchange="updateComprasItem('${id}', 'qty', this.value)" class="w-16 border rounded-lg px-1 py-1 text-center">
+                        <button onclick="stepComprasQty('${id}', 1)" class="w-8 h-8 rounded-lg bg-gray-100 hover:bg-gray-200 font-bold">+</button>
+                        <span class="text-[11px] text-gray-400 ml-1">${info}</span>
+                    </div>
+                    <label class="flex items-center gap-1 text-sm text-gray-500">$<input type="number" min="0" step="any" value="${item.cost}" onchange="updateComprasItem('${id}', 'cost', this.value)" class="w-24 border rounded-lg px-1 py-1 text-right" title="Costo unitario"></label>
+                    <span class="text-sm font-bold text-gray-700 ml-auto">$${formatMoney((item.qty || 0) * (item.cost || 0))}</span>
+                    <input type="text" value="${escapeHtml(item.note || '')}" placeholder="Nota (opcional)" onchange="updateComprasItem('${id}', 'note', this.value)" class="w-full border rounded-lg px-2 py-1 text-sm">
+                </div>
+            </div>`;
+        }
+
+        function renderComprasTotals() {
+            const el = document.getElementById('compras-totals');
+            if (!el) return;
+            const list = getComprasList();
+            const sub = i => (i.qty || 0) * (i.cost || 0);
+            const total = list.reduce((s, i) => s + sub(i), 0);
+            const pending = list.filter(i => !i.bought).reduce((s, i) => s + sub(i), 0);
+            const bought = list.filter(i => i.bought).length;
+            el.innerHTML = `
+                <div class="flex flex-wrap gap-x-6 gap-y-1">
+                    <span>Total general: <b class="text-lg">$${formatMoney(total)}</b></span>
+                    <span>Pendiente: <b class="text-orange-700">$${formatMoney(pending)}</b></span>
+                    <span class="text-gray-500">${list.length} producto${list.length === 1 ? '' : 's'} · ${bought} comprado${bought === 1 ? '' : 's'}</span>
+                </div>`;
+        }
+
+        function updateComprasItem(id, field, value) {
+            const item = getComprasList().find(i => i.id === id);
+            if (!item) return;
+            if (field === 'qty' || field === 'cost') item[field] = Math.max(0, parseTypedNumber(value) || 0);
+            else if (field === 'bought') item.bought = !!value;
+            else if (field === 'note') item.note = String(value || '').slice(0, 200);
+            item.updatedAt = Date.now();
+            saveComprasList();
+            renderComprasList();
+        }
+        function stepComprasQty(id, delta) {
+            const item = getComprasList().find(i => i.id === id);
+            if (!item) return;
+            item.qty = Math.max(0, Math.round(((item.qty || 0) + delta) * 1000) / 1000);
+            item.updatedAt = Date.now();
+            saveComprasList();
+            renderComprasList();
+        }
+        function removeComprasItem(id) {
+            appState.shoppingList = getComprasList().filter(i => i.id !== id);
+            saveComprasList();
+            renderComprasList();
+        }
+        async function clearBoughtComprasItems() {
+            const bought = getComprasList().filter(i => i.bought);
+            if (bought.length === 0) { showNotification('No hay nada tildado como comprado', 'info'); return; }
+            if (!(await showConfirmModal(`¿Sacar de la lista ${bought.length} producto${bought.length === 1 ? '' : 's'} tildado${bought.length === 1 ? '' : 's'}?\n\nNo se carga nada al stock (para eso está "Cargar al stock").`))) return;
+            appState.shoppingList = getComprasList().filter(i => !i.bought);
+            saveComprasList();
+            renderComprasList();
+        }
+
+        // Suma lo tildado al stock con applyPurchaseLine (lote nuevo, costo de referencia,
+        // plata de Caja/Cuenta, inversión y libro de stock, con la fecha de trabajo) y lo saca de la lista.
+        async function loadComprasToStock() {
+            const source = (document.getElementById('compras-payment-source') || {}).value === 'bank' ? 'bank' : 'cash';
+            const byId = new Map((appState.inventory || []).map(p => [p.id, p]));
+            const toLoad = getComprasList().filter(i => i.bought && i.qty > 0 && byId.has(i.productId));
+            if (toLoad.length === 0) { showNotification('Tildá como comprado lo que querés cargar (con cantidad)', 'error'); return; }
+            const total = toLoad.reduce((s, i) => s + i.qty * (i.cost || 0), 0);
+            const available = source === 'cash' ? appState.cash : appState.bank;
+            const lines = toLoad.map(i => {
+                const p = byId.get(i.productId);
+                const costChange = Math.abs((p.cost || 0) - (i.cost || 0)) > 0.005 ? ` (costo antes $${formatMoney(p.cost || 0)})` : '';
+                return `• ${p.name}: ${comprasQtyText(i.qty)} × $${formatMoney(i.cost || 0)} = $${formatMoney(i.qty * (i.cost || 0))}${costChange}`;
+            });
+            const msg = `Cargar al stock ${toLoad.length} producto${toLoad.length === 1 ? '' : 's'}:\n\n${lines.join('\n')}\n\nTotal: $${formatMoney(total)} — sale de ${source === 'cash' ? 'Caja' : 'Cuenta'}` +
+                (total > available ? `\n\n⚠️ Queda en negativo (tenés $${formatMoney(available)}).` : '') +
+                `\n\nLos cargados se sacan de la lista.`;
+            if (!(await showConfirmModal(msg))) return;
+            // Volver a buscar después del await (la fusión con la nube reemplaza los arrays)
+            const ids = new Set(toLoad.map(i => i.id));
+            let done = 0, spent = 0;
+            getComprasList().filter(i => ids.has(i.id)).forEach(i => {
+                const product = (appState.inventory || []).find(p => p.id === i.productId);
+                if (!product || !(i.qty > 0)) return;
+                applyPurchaseLine({ product, qty: i.qty, cost: i.cost || 0, expiry: '', source, conceptPrefix: 'Compra' });
+                done++; spent += i.qty * (i.cost || 0);
+                i._loaded = true;
+            });
+            appState.shoppingList = getComprasList().filter(i => !i._loaded);
+            saveComprasList();
+            showNotification(`✅ Cargados ${done} producto${done === 1 ? '' : 's'} al stock: $${formatMoney(spent)}`, 'success');
+            renderAll();
+            renderCompras();
+        }
+
+        // Lo que viaja al celu dentro de kioscos/shoppingListSnapshot (campo myList)
+        function buildComprasListSnapshot() {
+            const byId = new Map((appState.inventory || []).map(p => [p.id, p]));
+            return getComprasList().map(i => {
+                const p = byId.get(i.productId);
+                const s = p ? getComprasProductSuggestion(p) : null;
+                return {
+                    id: i.id, productId: i.productId,
+                    productName: p ? p.name : i.productName,
+                    supplier: p ? getSupplierName(p) : (i.supplier || 'Sin proveedor'),
+                    qty: i.qty || 0, cost: i.cost || 0, bought: !!i.bought, note: i.note || '',
+                    suggestedQty: s ? s.suggested : null, currentStock: s ? s.stock : null
+                };
+            });
+        }
+
+        window.setComprasTab = setComprasTab;
+        window.renderComprasSugerido = renderComprasSugerido;
+        window.saveComprasTargetDays = saveComprasTargetDays;
+        window.addSuggestedToComprasList = addSuggestedToComprasList;
+        window.addAllUrgentToComprasList = addAllUrgentToComprasList;
+        window.renderComprasSearch = renderComprasSearch;
+        window.addSearchedToComprasList = addSearchedToComprasList;
+        window.updateComprasItem = updateComprasItem;
+        window.stepComprasQty = stepComprasQty;
+        window.removeComprasItem = removeComprasItem;
+        window.clearBoughtComprasItems = clearBoughtComprasItems;
+        window.loadComprasToStock = loadComprasToStock;
+
         // ==================== REVISAR COMPRAS DEL CELULAR ====================
         // Cola de compras cargadas desde la app aparte de Compra Mayorista (pensada para
         // usar en el celular, en el mayorista). Cada documento de la colección
@@ -31594,7 +32092,8 @@ RESULTADOS:
             try {
                 renderDashboard();
             } catch(e) { console.error('Error en renderDashboard:', e); }
-            
+            try { updateComprasBadge(); } catch (e) {}
+
             try {
                 renderCart();
             } catch(e) { console.error('Error en renderCart:', e); }
@@ -34082,8 +34581,11 @@ RESULTADOS:
             // La huella se calcula sin updatedAt, para no re-subirlo si los sugeridos no cambiaron.
             try {
                 const snapshotData = buildShoppingListSnapshot();
-                const json = JSON.stringify({ data: snapshotData, updatedAt: new Date().toISOString() });
-                docs.set('shoppingListSnapshot', { json, hash: hashFirebaseDocJson('snapshot:' + JSON.stringify(snapshotData)) });
+                // myList = la Lista de compra armada en la sección Compras (la ve e imprime el celu)
+                let myList = [];
+                try { myList = buildComprasListSnapshot(); } catch (e) { console.warn('No se pudo armar la lista de compra para el celu:', e); }
+                const json = JSON.stringify({ data: snapshotData, myList, updatedAt: new Date().toISOString() });
+                docs.set('shoppingListSnapshot', { json, hash: hashFirebaseDocJson('snapshot:' + JSON.stringify(snapshotData) + '|' + JSON.stringify(myList)) });
             } catch (e) {
                 console.warn('No se pudo generar el snapshot de lista de compras:', e);
             }
@@ -36616,7 +37118,7 @@ RESULTADOS:
             </div>
             <div id="candy-mix-list" class="space-y-1.5 my-2 max-h-80 overflow-y-auto"></div>
 
-            <div class="p-3 bg-pink-50 rounded-xl flex justify-between items-center mb-4">
+            <div class="p-3 bg-pink-50 rounded-xl flex justify-between items-center mb-4" data-sticky-with-foot>
                 <span class="text-sm text-gray-600">Gastado / Monto</span>
                 <span class="font-bold text-pink-800" id="candy-mix-spent">$0 / $0</span>
             </div>

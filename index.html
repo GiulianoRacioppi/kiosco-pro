@@ -69,7 +69,10 @@
             #ticket-print-modal { display: flex !important; position: static !important; width: 100% !important; height: auto !important; background: white !important; z-index: 99999 !important; }
             #ticket-print-modal > div { box-shadow: none !important; max-width: 100% !important; width: 100% !important; }
             #ticket-print-modal #ticket-print-content { display: block !important; }
+            body.print-compras > #compras-print-area { display: block !important; }
+            body.print-compras > #ticket-print-modal, body.print-compras .modal { display: none !important; }
         }
+        #compras-print-area { display: none; font-family: Arial, sans-serif; color: #000; }
         
         /* Success animation */
         .success-check {
@@ -2352,6 +2355,8 @@
                                 <option value="bank">🏦 Cuenta</option>
                             </select>
                         </label>
+                        <button onclick="printComprasList('pdf')" class="flex-1 sm:flex-none bg-gray-100 hover:bg-gray-200 text-gray-700 px-3 py-2 rounded-xl font-bold text-sm" title="Hoja A4: se guarda como PDF y se abre para imprimir">📄 Lista en PDF (A4)</button>
+                        <button onclick="printComprasList('ticket')" class="flex-1 sm:flex-none bg-gray-100 hover:bg-gray-200 text-gray-700 px-3 py-2 rounded-xl font-bold text-sm" title="Impresora de tickets">🧾 Ticket</button>
                         <button onclick="clearBoughtComprasItems()" class="flex-1 sm:flex-none bg-gray-100 hover:bg-gray-200 text-gray-700 px-3 py-2 rounded-xl font-bold text-sm">🧹 Vaciar comprados</button>
                         <button onclick="loadComprasToStock()" class="flex-1 sm:flex-none bg-orange-600 hover:bg-orange-700 text-white px-3 py-2 rounded-xl font-bold text-sm">📦 Cargar al stock (tildados)</button>
                     </div>
@@ -30036,6 +30041,103 @@ No alcanza para todo: "Con la plata de hoy" es lo que conviene comprar primero (
             saveComprasList();
             renderComprasList();
         }
+        // Lista de compra para imprimir: lo que falta comprar (si ya está todo tildado, todo),
+        // por proveedor. En la app de escritorio va a la impresora térmica (ahí el diálogo de
+        // window.print() no aparece); en el navegador, a la impresora normal.
+        function getComprasPrintGroups() {
+            const list = getComprasList();
+            const pending = list.filter(i => !i.bought);
+            const items = pending.length ? pending : list;
+            const byId = new Map((appState.inventory || []).map(p => [p.id, p]));
+            const rows = items.map(item => {
+                const product = byId.get(item.productId);
+                return { item, name: product ? product.name : item.productName, supplier: product ? getSupplierName(product) : (item.supplier || 'Sin proveedor') };
+            });
+            const groups = new Map();
+            rows.forEach(r => { if (!groups.has(r.supplier)) groups.set(r.supplier, []); groups.get(r.supplier).push(r); });
+            return Array.from(groups.entries()).sort((a, b) => a[0].localeCompare(b[0])).map(([supplier, rs]) => {
+                rs.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+                const sup = (appState.suppliers || []).find(s => s.name === supplier);
+                return { supplier, phone: sup && sup.phone ? sup.phone : '', rows: rs, subtotal: rs.reduce((s, r) => s + (r.item.qty || 0) * (r.item.cost || 0), 0) };
+            });
+        }
+
+        // Cuerpo de la lista para hoja (PDF o impresora común); estilos en línea para que
+        // sirva también como documento suelto.
+        function buildComprasPrintBody(groups) {
+            const total = groups.reduce((s, g) => s + g.subtotal, 0);
+            const count = groups.reduce((s, g) => s + g.rows.length, 0);
+            const td = 'padding:5px 4px;border-bottom:1px solid #ccc;vertical-align:top;';
+            return `<div style="font-family:Arial,sans-serif;color:#000">
+                <div style="font-size:20px;font-weight:bold">Lista de compras</div>
+                <div style="font-size:12px;margin-bottom:6px">${new Date().toLocaleDateString('es-AR')} · ${count} producto${count === 1 ? '' : 's'} · Total $${formatMoney(total)}</div>`
+                + groups.map(g => `<div style="font-size:15px;font-weight:bold;margin:14px 0 4px;border-bottom:2px solid #000;padding-bottom:2px;page-break-after:avoid">${escapeHtml(g.supplier)}${g.phone ? ` <span style="font-weight:normal;font-size:12px">Tel ${escapeHtml(g.phone)}</span>` : ''}</div>
+                    <table style="width:100%;border-collapse:collapse;font-size:13px">${g.rows.map(r => `<tr style="page-break-inside:avoid"><td style="${td}width:22px"><span style="width:14px;height:14px;border:1.5px solid #000;display:inline-block"></span></td><td style="${td}width:60px;text-align:right"><b>${comprasQtyText(r.item.qty || 0)}</b></td><td style="${td}">${escapeHtml(r.name)}${r.item.note ? `<div style="font-size:11px;color:#555">${escapeHtml(r.item.note)}</div>` : ''}</td><td style="${td}width:95px;text-align:right">${r.item.cost > 0 ? '$' + formatMoney((r.item.qty || 0) * r.item.cost) : ''}</td></tr>`).join('')}
+                    ${g.subtotal > 0 ? `<tr><td colspan="3" style="${td}text-align:right">Subtotal</td><td style="${td}text-align:right"><b>$${formatMoney(g.subtotal)}</b></td></tr>` : ''}</table>`).join('')
+                + '</div>';
+        }
+
+        // mode: 'pdf' (hoja A4) o 'ticket' (impresora de tickets)
+        async function printComprasList(mode) {
+            const groups = getComprasPrintGroups();
+            if (!groups.length) { showNotification('La lista está vacía', 'warning'); return; }
+            const isDesktop = !!(window.kioscoDesktop && window.kioscoDesktop.isElectron);
+            if (mode === 'ticket' && isDesktop) {
+                const total = groups.reduce((s, g) => s + g.subtotal, 0);
+                const count = groups.reduce((s, g) => s + g.rows.length, 0);
+                const lines = [
+                    { text: 'LISTA DE COMPRAS', align: 'center', bold: true },
+                    { text: new Date().toLocaleDateString('es-AR') + ' - ' + count + ' producto' + (count === 1 ? '' : 's'), align: 'center' }
+                ];
+                groups.forEach(g => {
+                    lines.push({ hr: true });
+                    lines.push({ text: g.supplier.toUpperCase() + (g.phone ? ' - Tel ' + g.phone : ''), bold: true });
+                    g.rows.forEach(r => {
+                        lines.push({ text: '[ ] ' + comprasQtyText(r.item.qty || 0) + ' x ' + r.name });
+                        if (r.item.cost > 0) lines.push({ left: '', right: '$' + formatMoney((r.item.qty || 0) * r.item.cost) });
+                        if (r.item.note) lines.push({ text: '    ' + r.item.note });
+                    });
+                    if (g.subtotal > 0) lines.push({ left: 'Subtotal', right: '$' + formatMoney(g.subtotal) });
+                });
+                lines.push({ hr: true });
+                lines.push({ left: 'TOTAL', right: '$' + formatMoney(total), bold: true });
+                try {
+                    const res = await window.kioscoDesktop.print({ mixedSizes: true, lines });
+                    if (res && res.ok) showNotification('🖨️ Lista enviada a la impresora de tickets', 'success');
+                    else showNotification('No se pudo imprimir: ' + ((res && res.error) || 'error de impresora'), 'error', 8000);
+                } catch (e) {
+                    showNotification('No se pudo imprimir: ' + e.message, 'error', 8000);
+                }
+                return;
+            }
+            const body = buildComprasPrintBody(groups);
+            if (isDesktop) {
+                // App de escritorio: se guarda como PDF A4 y se abre (ahí se imprime si querés)
+                if (!window.kioscoDesktop.savePdf) {
+                    showNotification('Cerrá y volvé a abrir la app para poder guardar el PDF', 'warning', 8000);
+                    return;
+                }
+                const html = '<!doctype html><html><head><meta charset="utf-8"><title>Lista de compras</title></head><body style="margin:0">' + body + '</body></html>';
+                try {
+                    const res = await window.kioscoDesktop.savePdf(html, 'Lista de compras ' + formatDateISO(new Date()) + '.pdf');
+                    if (res && res.ok) showNotification('📄 PDF guardado y abierto', 'success');
+                    else if (res && !res.canceled) showNotification('No se pudo guardar el PDF: ' + (res.error || ''), 'error', 8000);
+                } catch (e) {
+                    showNotification('No se pudo guardar el PDF: ' + e.message, 'error', 8000);
+                }
+                return;
+            }
+            // Navegador: diálogo de impresión (ahí se elige la impresora o "Guardar como PDF")
+            let area = document.getElementById('compras-print-area');
+            if (!area) { area = document.createElement('div'); area.id = 'compras-print-area'; document.body.appendChild(area); }
+            area.innerHTML = body;
+            document.body.classList.add('print-compras');
+            const done = () => { document.body.classList.remove('print-compras'); window.removeEventListener('afterprint', done); };
+            window.addEventListener('afterprint', done);
+            window.print();
+            setTimeout(done, 1000);
+        }
+
         async function clearBoughtComprasItems() {
             const bought = getComprasList().filter(i => i.bought);
             if (bought.length === 0) { showNotification('No hay nada tildado como comprado', 'info'); return; }
@@ -36456,7 +36558,10 @@ RESULTADOS:
         // elige una carpeta UNA vez; el handle se guarda en IndexedDB (los handles
         // no se pueden guardar en localStorage) y a partir de ahí la app escribe
         // backups JSON sin pedir nada más (salvo que el navegador pida re-permiso).
-        const fsBackupSupported = typeof window !== 'undefined' && 'showDirectoryPicker' in window && typeof indexedDB !== 'undefined';
+        // App de escritorio: el respaldo lo escribe la app (main.js), con la carpeta guardada
+        // en config.json. Queda activo solo al abrir, sin el permiso del navegador.
+        const nativeBackup = (typeof window !== 'undefined' && window.kioscoDesktop && window.kioscoDesktop.backup) || null;
+        const fsBackupSupported = !!nativeBackup || (typeof window !== 'undefined' && 'showDirectoryPicker' in window && typeof indexedDB !== 'undefined');
         let backupDirHandle = null;          // handle activo con permiso concedido
         let backupDirHandlePendiente = null; // handle guardado pero que necesita re-permiso (click del usuario)
         let backupCarpetaTimer = null;
@@ -36503,6 +36608,21 @@ RESULTADOS:
 
         // Al abrir la app: recuperar la carpeta guardada (si existe)
         async function initBackupFolder() {
+            if (nativeBackup) {
+                try {
+                    const r = await nativeBackup.getFolder();
+                    if (r && r.folder && r.exists) {
+                        backupDirHandle = { native: true, name: r.folder };
+                        escribirBackupEnCarpeta(true);
+                    } else if (r && r.folder) {
+                        showNotification('⚠️ No se encontró la carpeta de respaldo "' + r.folder + '". Elegí otra.', 'warning', 10000);
+                    }
+                } catch (e) {
+                    console.warn('No se pudo leer la carpeta de respaldo de la app:', e);
+                }
+                renderFolderBackupUI();
+                return;
+            }
             if (!fsBackupSupported) { renderFolderBackupUI(); return; }
             try {
                 const handle = await idbLeerHandle();
@@ -36522,6 +36642,21 @@ RESULTADOS:
 
         // Click del usuario: elegir carpeta nueva
         async function elegirCarpetaBackup() {
+            if (nativeBackup) {
+                try {
+                    const r = await nativeBackup.chooseFolder();
+                    if (!r || !r.folder) return; // canceló
+                    backupDirHandle = { native: true, name: r.folder };
+                    backupDirHandlePendiente = null;
+                    renderFolderBackupUI();
+                    await escribirBackupEnCarpeta(true);
+                    if (backupDirHandle) showNotification('📁 Respaldo activado en "' + r.folder + '"', 'success');
+                } catch (e) {
+                    console.error('Error eligiendo carpeta de respaldo:', e);
+                    showNotification('No se pudo activar el respaldo en carpeta', 'error');
+                }
+                return;
+            }
             if (!fsBackupSupported) {
                 showNotification('Tu navegador no soporta esto. Usá Chrome o Edge en la PC.', 'warning');
                 return;
@@ -36565,7 +36700,7 @@ RESULTADOS:
             backupDirHandle = null;
             backupDirHandlePendiente = null;
             if (backupCarpetaTimer) { clearTimeout(backupCarpetaTimer); backupCarpetaTimer = null; }
-            try { await idbBorrarHandle(); } catch (_) {}
+            try { if (nativeBackup) await nativeBackup.clearFolder(); else await idbBorrarHandle(); } catch (_) {}
             try { localStorage.removeItem('kioscopro-folder-backup-time'); } catch (_) {}
             renderFolderBackupUI();
             showNotification('Respaldo en carpeta desactivado', 'info');
@@ -36601,6 +36736,25 @@ RESULTADOS:
                 return;
             }
             backupCarpetaUltimaEscritura = Date.now();
+            if (backupDirHandle.native) {
+                try {
+                    const r = await nativeBackup.write(JSON.stringify(appState), 'kioscopro-backup-' + formatDateISO(new Date()) + '.json');
+                    if (r && r.ok) {
+                        try { localStorage.setItem('kioscopro-folder-backup-time', Date.now().toString()); } catch (_) {}
+                    } else if (r && r.code === 'missing') {
+                        // La carpeta se borró o se movió: se pide otra (cartel)
+                        backupDirHandle = null;
+                        showNotification('⚠️ No se encontró la carpeta de respaldo' + (r.folder ? ' "' + r.folder + '"' : '') + '. Elegí otra.', 'warning', 10000);
+                    } else {
+                        console.error('Error escribiendo backup en carpeta:', r && r.error);
+                        if (forzar || (r && r.code === 'full')) showNotification(r && r.code === 'full' ? '⚠️ No se pudo guardar el respaldo: el disco está lleno' : '⚠️ No se pudo guardar el respaldo en la carpeta', 'error', 10000);
+                    }
+                } catch (e) {
+                    console.error('Error escribiendo backup en carpeta:', e);
+                }
+                renderFolderBackupUI();
+                return;
+            }
             try {
                 const contenido = JSON.stringify(appState);
                 const archivo = await backupDirHandle.getFileHandle('kioscopro-backup.json', { create: true });
@@ -36695,7 +36849,8 @@ RESULTADOS:
             // sea cual sea el estado del respaldo. Es una decisión del dueño, explícita
             // y por dispositivo (localStorage), no algo que dependa de si el navegador
             // soporta o no la carpeta.
-            if (backupUnsupportedAcknowledged) {
+            // En la app de escritorio (la PC) el respaldo es obligatorio siempre.
+            if (backupUnsupportedAcknowledged && !nativeBackup) {
                 modal.classList.remove('active');
                 return true;
             }
@@ -36729,7 +36884,7 @@ RESULTADOS:
             // cual sea el estado -- así en el celu (aunque el navegador SÍ soporte la
             // carpeta y pida elegir una) hay una salida explícita, sin depender de que
             // la detección automática acierte.
-            btnSkip.classList.remove('hidden');
+            btnSkip.classList.toggle('hidden', !!nativeBackup);
 
             modal.classList.add('active');
             return false;

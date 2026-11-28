@@ -29765,11 +29765,27 @@ No alcanza para todo: "Con la plata de hoy" es lo que conviene comprar primero (
                 <div class="bg-white rounded-2xl shadow overflow-hidden">
                     <div class="bg-orange-50 px-3 py-2 text-sm flex justify-between gap-2"><span><b class="text-orange-800">${escapeHtml(g.supplier)}</b>${supInfo ? ` <span class="text-xs text-gray-500">${escapeHtml(supInfo)}</span>` : ''}</span><span class="text-orange-500 font-medium">${g.items.length}</span></div>
                     ${g.items.map(r => {
-                        const arrow = r.trend > 0 ? '<span class="text-green-600 font-bold" title="Vendió más de 30% arriba del promedio">↑</span>' : r.trend < 0 ? '<span class="text-blue-600 font-bold" title="Vendió más de 30% abajo del promedio">↓</span>' : '';
                         const already = inList.has(r.product.id);
+                        // Pico y promedio semanal de todo el historial; la última semana se compara
+                        // contra ese promedio (±30%) y si iguala o pasa el pico, es récord.
                         const wk = getWeeklyHistoricalStats(r.product.id);
-                        const peakText = wk.weeklyPeak > 0 || wk.weeklyAvg > 0
-                            ? ` · Semana: pico <b>${fmtNumber(wk.weeklyPeak, 0)}</b> / prom <b>${fmtNumber(wk.weeklyAvg, 1)}</b>` : '';
+                        const hasHist = wk.weeklyPeak > 0 || wk.weeklyAvg > 0;
+                        let trend = r.trend;
+                        if (wk.weeklyAvg > 0) trend = r.weekSold > wk.weeklyAvg * 1.3 ? 1 : r.weekSold < wk.weeklyAvg * 0.7 ? -1 : 0;
+                        const record = hasHist && r.weekSold > 0 && r.weekSold >= wk.weeklyPeak;
+                        const arrow = record ? '<span class="text-green-700 font-bold" title="Igualó o pasó el pico histórico">↑🔥</span>'
+                            : trend > 0 ? '<span class="text-green-600 font-bold" title="Más de 30% arriba del promedio">↑</span>'
+                            : trend < 0 ? '<span class="text-blue-600 font-bold" title="Más de 30% abajo del promedio">↓</span>'
+                            : '<span class="text-gray-400 font-bold" title="Cerca del promedio">=</span>';
+                        const peakText = hasHist
+                            ? `<p class="text-xs text-gray-600">Semana: pico histórico <b>${fmtNumber(wk.weeklyPeak, 0)}</b> · prom <b>${fmtNumber(wk.weeklyAvg, 1)}</b> · últ. semana <b>${comprasQtyText(r.weekSold)}</b> ${arrow}</p>`
+                            : `<p class="text-xs text-gray-600">Últ. semana <b>${comprasQtyText(r.weekSold)}</b> ${arrow}</p>`;
+                        // Stock actual en un cuadro: es lo primero que hay que ver.
+                        const isW = r.product.saleByWeight && r.product.weightPerUnit > 0;
+                        const stockShown = isW ? fmtNumber(Math.max(0, r.stock) * r.product.weightPerUnit, 0) + 'g' : comprasQtyText(Math.max(0, r.stock));
+                        const boxCls = (r.stock <= 0 || r.urgent) ? 'border-red-400 bg-red-100 text-red-700'
+                            : r.daysLeft <= 7 ? 'border-yellow-400 bg-yellow-50 text-yellow-800'
+                            : 'border-green-400 bg-green-50 text-green-700';
                         const outText = r.daysOut > 0
                             ? `<p class="text-[11px] text-red-600 font-medium">Sin stock ${r.daysOut} día${r.daysOut === 1 ? '' : 's'} en el último mes: la venta real puede ser mayor${r.daysOut >= STOCKOUT_SAFETY_MIN_DAYS ? ' (el sugerido ya suma el margen)' : ''}</p>` : '';
                         const cut = r.budgetQty !== undefined && r.budgetQty < r.suggested;
@@ -29778,10 +29794,15 @@ No alcanza para todo: "Con la plata de hoy" es lo que conviene comprar primero (
                             : '';
                         const money = r.unitCost > 0 && !(cut && !(r.budgetQty > 0)) ? `<span class="text-[11px] text-gray-500">$${formatMoney(Math.min(r.budgetQty ?? r.suggested, r.suggested) * r.unitCost)}</span>` : '';
                         return `
-                        <div class="px-3 py-2 border-t flex flex-wrap items-center gap-x-4 gap-y-1 ${r.urgent ? 'bg-red-50' : ''}">
+                        <div class="px-3 py-2 border-t flex flex-wrap items-center gap-x-3 gap-y-1 ${r.urgent ? 'bg-red-50' : ''}">
+                            <div class="shrink-0 w-16 rounded-xl border-2 ${boxCls} text-center py-1 leading-tight" title="Stock actual">
+                                <div class="text-xl font-extrabold">${stockShown}</div>
+                                <div class="text-[10px] font-bold uppercase">stock</div>
+                            </div>
                             <div class="flex-1 min-w-[10rem]">
                                 <p class="font-medium ${r.urgent ? 'text-red-700' : 'text-gray-900'}">${escapeHtml(r.product.name)}</p>
-                                <p class="text-xs text-gray-500">Venta/día con stock: <b>${comprasQtyText(Math.round(r.daily * 10) / 10)}</b> · Últ. semana: <b>${comprasQtyText(r.weekSold)}</b> ${arrow}${peakText} · Stock: <b>${comprasQtyText(r.stock)}</b> · <span class="${r.urgent ? 'text-red-600 font-bold' : ''}">Días: ${comprasDaysText(r.daysLeft)}</span></p>
+                                <p class="text-xs text-gray-500">Venta/día con stock: <b>${comprasQtyText(Math.round(r.daily * 10) / 10)}</b> · <span class="${r.urgent ? 'text-red-600 font-bold' : ''}">Alcanza: ${comprasDaysText(r.daysLeft)} días</span></p>
+                                ${peakText}
                                 ${outText}
                                 ${getComprasShelfLifeNote(r.product, r.daily, Math.max(0, r.stock), r.suggested)}
                             </div>

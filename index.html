@@ -35173,7 +35173,25 @@ RESULTADOS:
                     toWrite = allDocs;
                     // Usar writeBatch para que todos los documentos (main + chunks) se escriban atómicamente.
                     // Así ningún dispositivo lee un main con chunkCounts/docHashes que aún no existan.
-                    if (toWrite.length + 1 <= 500) {
+                    // Firestore corta cada envío en ~18 MB ("Request payload size exceeds the
+                    // limit"). Con todos los datos (nov 2026: ~12 MB de JSON) la subida completa
+                    // en un solo lote ya llegaba al límite y fallaba. Si pasa de ~7 MB se sube en
+                    // varios lotes: primero los datos, el main al final (como el caso de +500).
+                    const FULL_BATCH_MAX_BYTES = 7 * 1024 * 1024;
+                    const fullBytes = toWrite.reduce((s, [, json]) => s + json.length, 0) + mainJson.length;
+                    if (fullBytes > FULL_BATCH_MAX_BYTES) {
+                        let batch = writeBatch(window.db), bytes = 0, ops = 0;
+                        for (const [name, json] of toWrite) {
+                            if (ops > 0 && (bytes + json.length > FULL_BATCH_MAX_BYTES || ops >= 450)) {
+                                await batch.commit();
+                                batch = writeBatch(window.db); bytes = 0; ops = 0;
+                            }
+                            batch.set(doc(window.db, 'kioscos', name), JSON.parse(json));
+                            bytes += json.length; ops++;
+                        }
+                        if (ops > 0) await batch.commit();
+                        await setDoc(mainRef, cleanMain);
+                    } else if (toWrite.length + 1 <= 500) {
                         const batch = writeBatch(window.db);
                         for (const [name, json] of toWrite) {
                             batch.set(doc(window.db, 'kioscos', name), JSON.parse(json));
@@ -36560,7 +36578,10 @@ RESULTADOS:
         // backups JSON sin pedir nada más (salvo que el navegador pida re-permiso).
         // App de escritorio: el respaldo lo escribe la app (main.js), con la carpeta guardada
         // en config.json. Queda activo solo al abrir, sin el permiso del navegador.
-        const nativeBackup = (typeof window !== 'undefined' && window.kioscoDesktop && window.kioscoDesktop.backup) || null;
+        // Si la app de escritorio todavía no se reabrió después de actualizarla, main.js no tiene
+        // los manejadores ('No handler registered'): se usa el modo del navegador hasta reabrirla.
+        let nativeBackup = (typeof window !== 'undefined' && window.kioscoDesktop && window.kioscoDesktop.backup) || null;
+        const isNoHandlerError = (e) => /No handler registered/i.test(String((e && e.message) || e));
         const fsBackupSupported = !!nativeBackup || (typeof window !== 'undefined' && 'showDirectoryPicker' in window && typeof indexedDB !== 'undefined');
         let backupDirHandle = null;          // handle activo con permiso concedido
         let backupDirHandlePendiente = null; // handle guardado pero que necesita re-permiso (click del usuario)
@@ -36619,9 +36640,9 @@ RESULTADOS:
                     }
                 } catch (e) {
                     console.warn('No se pudo leer la carpeta de respaldo de la app:', e);
+                    if (isNoHandlerError(e)) nativeBackup = null; // app sin reabrir: modo navegador
                 }
-                renderFolderBackupUI();
-                return;
+                if (nativeBackup) { renderFolderBackupUI(); return; }
             }
             if (!fsBackupSupported) { renderFolderBackupUI(); return; }
             try {
@@ -36653,7 +36674,13 @@ RESULTADOS:
                     if (backupDirHandle) showNotification('📁 Respaldo activado en "' + r.folder + '"', 'success');
                 } catch (e) {
                     console.error('Error eligiendo carpeta de respaldo:', e);
-                    showNotification('No se pudo activar el respaldo en carpeta', 'error');
+                    if (isNoHandlerError(e)) {
+                        nativeBackup = null;
+                        showNotification('Cerrá la app del todo y volvé a abrirla para activar el respaldo nuevo. Mientras, elegí la carpeta otra vez.', 'warning', 10000);
+                        renderFolderBackupUI();
+                    } else {
+                        showNotification('No se pudo activar el respaldo en carpeta', 'error');
+                    }
                 }
                 return;
             }

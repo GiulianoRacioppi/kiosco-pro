@@ -29811,9 +29811,16 @@ No alcanza para todo: "Con la plata de hoy" es lo que conviene comprar primero (
                                     <span class="text-sm font-bold ${cut ? 'text-gray-400 line-through' : r.urgent ? 'text-red-700' : 'text-orange-700'}">${comprasQtyText(r.suggested)} u.</span>
                                     <div>${budgetText} ${money}</div>
                                 </div>
-                                ${already
-                                    ? '<span class="text-xs text-green-600 font-bold px-2 py-1">✓ En la lista</span>'
-                                    : `<button onclick="addSuggestedToComprasList('${r.product.id}')" class="bg-orange-600 hover:bg-orange-700 text-white px-3 py-1.5 rounded-lg font-bold text-sm">+ Agregar</button>`}
+                                <div class="flex flex-col items-end gap-1">
+                                    <div class="flex items-center gap-1">
+                                        <button onclick="stepComprasSug('${r.product.id}', -1)" class="w-8 h-8 rounded-lg bg-gray-100 hover:bg-gray-200 font-bold" title="Restar">−</button>
+                                        <input type="number" min="0" step="any" value="${comprasSugQty(r.product.id, r.suggested)}" onchange="setComprasSug('${r.product.id}', this.value)" class="w-14 border rounded-lg px-1 py-1 text-center font-bold ${already ? 'border-green-400 text-green-700' : ''}" title="${already ? 'Cantidad en la lista' : 'Cantidad a agregar'}">
+                                        <button onclick="stepComprasSug('${r.product.id}', 1)" class="w-8 h-8 rounded-lg bg-gray-100 hover:bg-gray-200 font-bold" title="Sumar">+</button>
+                                    </div>
+                                    ${already
+                                        ? '<span class="text-xs text-green-600 font-bold">✓ En la lista</span>'
+                                        : `<button onclick="addSuggestedToComprasList('${r.product.id}')" class="bg-orange-600 hover:bg-orange-700 text-white px-3 py-1 rounded-lg font-bold text-sm">+ Agregar</button>`}
+                                </div>
                             </div>
                         </div>`;
                     }).join('')}
@@ -29843,10 +29850,42 @@ No alcanza para todo: "Con la plata de hoy" es lo que conviene comprar primero (
             });
             return true;
         }
+        // Cantidad del − / + del Sugerido: si ya está en la lista, es la de la lista;
+        // si no, la que se va eligiendo (en memoria) o el sugerido.
+        const comprasSugDraft = {};
+        function comprasSugQty(productId, suggested) {
+            const item = getComprasList().find(i => i.productId === productId);
+            if (item) return item.qty || 0;
+            if (comprasSugDraft[productId] !== undefined) return comprasSugDraft[productId];
+            return suggested || 1;
+        }
+        function setComprasSugQty(productId, qty) {
+            qty = Math.max(0, Math.round((Number(qty) || 0) * 1000) / 1000);
+            const item = getComprasList().find(i => i.productId === productId);
+            if (item) {
+                item.qty = qty;
+                item.updatedAt = Date.now();
+                saveComprasList();
+            } else {
+                comprasSugDraft[productId] = qty;
+            }
+            renderComprasSugerido();
+        }
+        function stepComprasSug(productId, delta) {
+            const product = (appState.inventory || []).find(p => p.id === productId);
+            if (!product) return;
+            setComprasSugQty(productId, comprasSugQty(productId, getComprasProductSuggestion(product).suggested) + delta);
+        }
+        function setComprasSug(productId, value) {
+            setComprasSugQty(productId, parseTypedNumber(value) || 0);
+        }
         function addSuggestedToComprasList(productId) {
             const product = (appState.inventory || []).find(p => p.id === productId);
             if (!product) return;
-            if (addToComprasList(productId, getComprasProductSuggestion(product).suggested || 1)) {
+            const qty = comprasSugQty(productId, getComprasProductSuggestion(product).suggested);
+            if (qty <= 0) { showNotification('Elegí cuántas unidades agregar', 'warning'); return; }
+            if (addToComprasList(productId, qty)) {
+                delete comprasSugDraft[productId];
                 saveComprasList();
                 showNotification(`Agregado: ${escapeHtml(product.name)}`, 'success', 1500);
             }

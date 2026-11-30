@@ -5231,7 +5231,7 @@
             // Ventanas largas: ✕ y botones fijos, y que abran desde arriba
             enhanceModals();
             // Arreglo de la factura del 30/11 (solo si la PC es la principal y sigue faltando)
-            setTimeout(() => { try { offerFacturaRepair(); } catch (e) { console.error(e); } }, 15000);
+            setTimeout(() => { Promise.resolve().then(offerFacturaRepair).then(offerConteoDupRepair).catch(e => console.error(e)); }, 15000);
 
             // Inventory form handler
             const invForm = document.getElementById('add-inventory-form');
@@ -7363,7 +7363,7 @@
                         <span class="text-xs text-gray-500 w-16 text-right">$${formatMoney(d.subtotal)}</span>
                     </div>
                 </div>`;
-            }).join('');
+            }).join('') + renderUnmarkedCandyHint();
 
             const totalSpent = distribution.reduce((s, r) => s + r.subtotal, 0);
             // Si no se puede llegar justo al monto sin desparejar, se cobra lo que se lleva
@@ -7375,6 +7375,23 @@
             document.getElementById('candy-mix-reset')?.classList.toggle('hidden', candyMixManualQty.size === 0);
         }
         window.renderCandyMixList = renderCandyMixList;
+
+        // Productos con "caramelo" en el nombre que no están marcados como caramelo (ej: uno
+        // dado de alta de nuevo desde una factura): se avisan abajo del surtido para marcarlos
+        // con un toque, en vez de tener que buscarlos en el ⚙️.
+        function renderUnmarkedCandyHint() {
+            const unmarked = getActiveInventory()
+                .filter(p => !p.isCandy && !p.hiddenFromSale && /\bcaramel/i.test(p.name || ''))
+                .sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+            if (!unmarked.length) return '';
+            return `<div class="mt-2 p-2 rounded-lg border border-dashed border-pink-300 bg-pink-50 text-xs">
+                <p class="text-pink-700 font-bold mb-1">Sin marcar como caramelo (no salen en la lista):</p>
+                ${unmarked.map(p => `<div class="flex items-center justify-between gap-2 py-0.5">
+                    <span class="text-gray-800 break-words min-w-0">${escapeHtml(p.name)}</span>
+                    <button type="button" onclick="toggleCandyFlag('${p.id}', true)" class="shrink-0 bg-pink-100 hover:bg-pink-200 text-pink-700 font-bold px-2 py-1 rounded-lg">+ Marcar</button>
+                </div>`).join('')}
+            </div>`;
+        }
 
         // Saca los cambios hechos con + y − y vuelve al reparto parejo
         function resetCandyMixManual() {
@@ -25686,6 +25703,10 @@
                 }
                 if (!(await showConfirmModal('¿Terminar el conteo antes? Se resumen solo los ' + contados + ' productos ya contados.'))) return;
             }
+            // Un conteo se aplica UNA sola vez. El 30/11 se aplicó dos veces con 3 s de
+            // diferencia (dos toques / dos confirmaciones): duplicó sobrantes y mermas.
+            if (!stockCountSession || stockCountSession.applied) return;
+            stockCountSession.applied = true;
             const countedItems = stockCountSession.items.filter(i => i.counted !== null);
             let sobrantes = 0, faltantes = 0, exactos = 0;
             let sobranteValor = 0, faltanteValor = 0;
@@ -36253,7 +36274,7 @@ RESULTADOS:
         function toggleMasterDevice(isMaster) {
             localStorage.setItem('kioscopro-is-master', isMaster ? '1' : '0');
             try { if (window.kioscoDesktop && window.kioscoDesktop.setMaster) window.kioscoDesktop.setMaster(isMaster).catch(() => {}); } catch (_) {}
-            if (isMaster) setTimeout(() => offerFacturaRepair(), 800);
+            if (isMaster) setTimeout(() => { Promise.resolve().then(offerFacturaRepair).then(offerConteoDupRepair).catch(e => console.error(e)); }, 800);
             // Cambió el rol: lo que se sabía de la nube ya no aplica
             resetFirebaseUploadState();
             firebaseDownloadCache.clear();
@@ -36316,6 +36337,84 @@ RESULTADOS:
             syncToFirebase(true, {}, { full: true });
             console.log('🔧 Arreglo factura 30/11:', again.items.length, 'lotes, caja −' + paid);
             showNotification(`✅ Factura arreglada: ${again.items.length} productos y Caja −$${formatMoney(paid)}`, 'success', 8000);
+        }
+
+        // Arreglo puntual (2026-11-30): el conteo de stock de las 21:25 se aplicó dos veces
+        // (21:25:33 y 21:25:36, mismos "sistema → contado"), así que cada sobrante y cada
+        // merma quedó doble. Se deshace la segunda pasada: sus registros de Stock Gratis y
+        // Mermas (timestamp en ese segundo) y el movimiento real que hizo en el stock
+        // (del libro, porque una merma se corta en 0). Lo ya borrado a mano no se toca.
+        const CONTEO_DUP_FROM = 1796073936000, CONTEO_DUP_TO = 1796073937000, CONTEO_DUP_AUDIT = 'AUDIT-1796073936567';
+        function computeConteoDupRepair() {
+            const inWin = t => t >= CONTEO_DUP_FROM && t < CONTEO_DUP_TO;
+            const moves = (appState.stockLedger || []).filter(m => inWin(m.timestamp) && (m.reason === 'found-stock' || m.reason === 'loss'));
+            const found = (appState.foundStock || []).filter(f => f.reason === 'conteo' && inWin(f.timestamp));
+            const losses = (appState.losses || []).filter(l => l.reason === 'conteo' && inWin(l.timestamp));
+            const items = [];
+            found.forEach(f => {
+                const m = moves.find(m => m.productId === f.productId && m.reason === 'found-stock');
+                const product = (appState.inventory || []).find(p => p.id === f.productId);
+                if (m && product) items.push({ kind: 'found', rec: f, product, delta: -m.delta });
+            });
+            losses.forEach(l => {
+                const m = moves.find(m => m.productId === l.productId && m.reason === 'loss');
+                const product = (appState.inventory || []).find(p => p.id === l.productId);
+                // sin movimiento = ya estaba en 0 (ej: huevos): solo se borra el registro
+                if (product) items.push({ kind: 'loss', rec: l, product, delta: m ? -m.delta : 0 });
+            });
+            return items;
+        }
+
+        async function offerConteoDupRepair() {
+            if (!isMasterDevice()) return;
+            const items = computeConteoDupRepair();
+            if (!items.length) return;
+            const fmt = it => {
+                const p = it.product;
+                const w = p.saleByWeight && p.weightPerUnit > 0;
+                const q = w ? Math.round(Math.abs(it.delta) * p.weightPerUnit) + 'g' : +Math.abs(it.delta).toFixed(2);
+                return `• ${p.name}: ${it.delta > 0 ? '+' : '−'}${q}`;
+            };
+            const lines = items.filter(it => Math.abs(it.delta) > 1e-9).map(fmt).join('\n');
+            const ok = await showConfirmModal(`⚠️ El conteo de stock de hoy (21:25) se aplicó DOS veces: los sobrantes y las mermas quedaron dobles.\n\n¿Deshago la segunda vez? (${items.length} registros)\n\n${lines}\n\nNo mueve plata.`);
+            if (!ok) return;
+            let n = 0;
+            computeConteoDupRepair().forEach(it => {
+                const product = (appState.inventory || []).find(p => p.id === it.product.id);
+                if (!product) return;
+                const before = getProductStock(product);
+                if (!Array.isArray(product.batches)) product.batches = [];
+                if (it.delta < 0) {
+                    // sacar el sobrante de más (se había sumado al primer lote)
+                    let rest = -it.delta;
+                    for (const b of product.batches) {
+                        if (rest <= 0) break;
+                        const take = Math.min(rest, b.stock || 0);
+                        b.stock -= take; rest -= take;
+                    }
+                    product.batches = product.batches.filter(b => b.stock > 1e-9);
+                } else if (it.delta > 0) {
+                    // devolver la merma de más
+                    if (product.batches.length) product.batches[0].stock += it.delta;
+                    else product.batches.push({ id: 'BATCH-' + Date.now() + '-' + Math.random().toString(36).substr(2, 5), stock: it.delta, initialStock: it.delta, expiry: '', cost: product.cost || 0, dateAdded: formatDateISO(new Date()), invoiceType: 'black' });
+                }
+                product.stock = getProductStock(product);
+                product.updatedAt = new Date().toISOString();
+                if (it.kind === 'found') {
+                    appState.foundStock = appState.foundStock.filter(f => f.id !== it.rec.id);
+                    recordStockMovement(product.id, getProductStock(product) - before, 'found-deleted', it.rec.id, 'Conteo duplicado');
+                } else {
+                    appState.losses = appState.losses.filter(l => l.id !== it.rec.id);
+                    recordStockMovement(product.id, getProductStock(product) - before, 'loss-deleted', it.rec.id, 'Conteo duplicado');
+                }
+                n++;
+            });
+            appState.stockAudits = (appState.stockAudits || []).filter(a => a.id !== CONTEO_DUP_AUDIT);
+            saveToLocalStorage();
+            renderAll();
+            syncToFirebase(true, {}, { full: true });
+            console.log('🔧 Arreglo conteo duplicado 30/11:', n, 'registros');
+            showNotification(`✅ Conteo duplicado deshecho: ${n} registros`, 'success', 8000);
         }
 
         // App de escritorio: la marca también se guarda en config.json (main.js). Si el
@@ -37507,7 +37606,7 @@ RESULTADOS:
                 <label class="block text-sm font-medium text-gray-700">Elegí las variedades (tocá para marcar)</label>
                 <button type="button" id="candy-mix-reset" onclick="resetCandyMixManual()" class="hidden text-xs font-bold text-pink-600 hover:text-pink-800 shrink-0" title="Saca los cambios hechos con + y −">↺ Repartir parejo</button>
             </div>
-            <div id="candy-mix-list" class="space-y-1.5 my-2 max-h-80 overflow-y-auto"></div>
+            <div id="candy-mix-list" class="space-y-1.5 my-2"></div>
 
             <div class="p-3 bg-pink-50 rounded-xl flex justify-between items-center mb-4" data-sticky-with-foot>
                 <span class="text-sm text-gray-600">Gastado / Monto</span>

@@ -5230,8 +5230,8 @@
             
             // Ventanas largas: ✕ y botones fijos, y que abran desde arriba
             enhanceModals();
-            // Si la PC ya es la principal al abrir, ofrecer el arreglo del stock perdido.
-            setTimeout(() => { try { offerLostStockRepair(); } catch (e) { console.error(e); } }, 15000);
+            // Arreglo de la factura del 30/11 (solo si la PC es la principal y sigue faltando)
+            setTimeout(() => { try { offerFacturaRepair(); } catch (e) { console.error(e); } }, 15000);
 
             // Inventory form handler
             const invForm = document.getElementById('add-inventory-form');
@@ -36252,107 +36252,91 @@ RESULTADOS:
 
         function toggleMasterDevice(isMaster) {
             localStorage.setItem('kioscopro-is-master', isMaster ? '1' : '0');
+            try { if (window.kioscoDesktop && window.kioscoDesktop.setMaster) window.kioscoDesktop.setMaster(isMaster).catch(() => {}); } catch (_) {}
+            if (isMaster) setTimeout(() => offerFacturaRepair(), 800);
             // Cambió el rol: lo que se sabía de la nube ya no aplica
             resetFirebaseUploadState();
             firebaseDownloadCache.clear();
             showNotification(isMaster ? '💻 Este dispositivo ahora es el PRINCIPAL' : '📱 Este dispositivo ahora es SECUNDARIO', 'success');
-            if (isMaster) setTimeout(() => offerLostStockRepair(), 800);
         }
 
-        // Reparación del 2026-11-28: con el disco lleno, Windows rehízo el almacenamiento local
-        // y la PC perdió la marca de principal. Como secundaria, cada sincronización volvía a
-        // poner el inventario y la Caja/Cuenta de la nube: las compras y mermas de ese día
-        // quedaron anotadas (libro de stock, inversiones) pero el lote y la plata se perdieron.
-        // Mira el libro de stock de ese día: vuelve a poner los lotes perdidos (mismo id) y
-        // descuenta lo que faltaba, sin crear compras ni mermas nuevas. Pregunta antes.
-        const LOST_STOCK_REPAIR_DATE = '2026-11-28';
-        function computeLostStockRepair() {
-            const moves = (appState.stockLedger || []).filter(m => m && m.date === LOST_STOCK_REPAIR_DATE && m.productId);
-            const byProduct = new Map();
-            moves.forEach(m => { if (!byProduct.has(m.productId)) byProduct.set(m.productId, []); byProduct.get(m.productId).push(m); });
-            const fixes = [];
-            byProduct.forEach((list, productId) => {
+        // Arreglo puntual (2026-11-30): la factura escaneada a las 02:58 (fecha de trabajo 28/11)
+        // quedó anotada (inversiones + libro de stock) pero la PC estaba como secundaria y la
+        // nube pisó los lotes y la Caja. Lista exacta sacada del respaldo de las 03:43:
+        // [producto, lote, unidades, monto pagado, vencimiento, "compra real" ya vendida del mismo producto].
+        // Solo repone un lote si sigue faltando y el producto no tuvo movimientos después;
+        // la plata se descuenta solo por los lotes que repone, así nunca se aplica dos veces.
+        const FACTURA_REPAIR_20261130 = [["PROD-1784993754639","BATCH-1796018294205-a790q",12,19115.16,"2027-02-02",0],["PROD-1779073618075","BATCH-1796018294210-10rq9",30,27611.1,"2027-05-13",0],["PROD-1779060460132","BATCH-1796018294215-fcvk5",71,30904.17,"",435.27],["PROD-1782571236533","BATCH-1796018294218-qyxbk",675,18630,"2027-04-09",0],["PROD-1779073206157","BATCH-1796018294221-orb8o",3,2131.89,"2027-08-08",0],["PROD-1781361692803","BATCH-1796018294224-5mr52",7,3103.66,"2027-05-31",0],["PROD-1794800704331","BATCH-1796018294227-j1q3c",5,3557,"2027-11-12",0],["PROD-1793482107789","BATCH-1796018294231-y6k9c",4,3626.68,"2027-04-08",0],["PROD-1780920947049","BATCH-1796018294234-2z77t",9,10394.91,"2027-05-04",0],["PROD-1779074371545","BATCH-1796018294237-g4aaz",10,11549.9,"2027-04-25",1154.99],["PROD-1781965907764","BATCH-1796018294241-x5plb",3,3228.6,"2027-04-28",0],["PROD-1784392109841","BATCH-1796018294244-a30lq",6,6457.26,"2027-04-29",0],["PROD-1792986814729","BATCH-1796018294247-u5pyt",36,44398.44,"2027-01-02",0],["PROD-1793482095783","BATCH-1796018294250-d331b",6,13708.86,"2028-09-16",0],["PROD-1781361367303","BATCH-1796018294253-vej5i",3,6821.01,"2027-09-16",0],["PROD-1779073436970","BATCH-1796018294256-6zuad",1,2240.96,"2027-09-07",0],["PROD-1780149761322","BATCH-1796018294259-ez79v",5,4236.05,"2026-12-01",0],["PROD-1789838720313","BATCH-1796018294262-zve77",5,11201.1,"2027-01-02",0],["PROD-1789838866212","BATCH-1796018294265-3pj8h",3,7836.96,"2026-12-26",0],["PROD-1792986853791","BATCH-1796018294267-ak0f3",3,5719.47,"2027-01-06",0],["PROD-1792986857267","BATCH-1796018294270-8cm9f",5,9532.45,"2027-01-07",0],["PROD-1779073662277","BATCH-1796018294273-uues2",6,8440.5,"2027-05-27",0],["PROD-1788619398183","BATCH-1796018294276-2hp05",4,5787.48,"2027-07-19",0],["PROD-1792986849764","BATCH-1796018294279-t9qdp",1,1518.89,"2028-09-01",0]];
+        // Compra de caramelos super ácidos (producto nuevo) que se perdió entero: el producto no
+        // existe más. Se borra el registro (sin mover plata, nunca se descontó) para cargarlo de nuevo.
+        const FACTURA_REPAIR_ORPHAN_INV = 'PURCHASE-1796017799855';
+
+        function computeFacturaRepair() {
+            const ledger = appState.stockLedger || [];
+            const items = [];
+            FACTURA_REPAIR_20261130.forEach(([productId, batchId, qty, amount, expiry, extra]) => {
                 const product = (appState.inventory || []).find(p => p.id === productId);
-                if (!product || product.isComposite) return;
-                // Si después de ese día hubo movimientos, el último "stockAfter" de ese día ya no sirve.
-                if ((appState.stockLedger || []).some(m => m && m.productId === productId && m.date > LOST_STOCK_REPAIR_DATE)) return;
-                list.sort((a, b) => a.timestamp - b.timestamp);
-                const target = list[list.length - 1].stockAfter;
-                if (typeof target !== 'number') return;
-                const now = getProductStock(product);
-                if (Math.abs(now - target) < 0.001) return;
-                const fix = { product, now, target, batches: [], money: [], remove: 0 };
-                let projected = now;
-                list.filter(m => m.reason === 'add-stock' && m.delta > 0 && m.refId).forEach(m => {
-                    if ((product.batches || []).some(b => b.id === m.refId)) return;
-                    const inv = (appState.investments || []).find(i => i.batchId === m.refId);
-                    if (!inv) return; // compra borrada: no se repone
-                    fix.batches.push({ move: m, inv });
-                    if (inv.amount > 0) fix.money.push(inv);
-                    projected += m.delta;
-                });
-                if (projected > target + 0.001) fix.remove = projected - target;
-                fix.after = projected - fix.remove;
-                if (fix.batches.length || fix.remove > 0) fixes.push(fix);
+                if (!product || (product.batches || []).some(b => b.id === batchId)) return;
+                const move = ledger.find(m => m.refId === batchId);
+                if (!move) return; // la compra se borró
+                if (ledger.some(m => m.productId === productId && m.timestamp > move.timestamp + 1000)) return; // hubo movimientos después: a mano
+                items.push({ product, batchId, qty, amount, expiry, extra, date: move.date });
             });
-            return fixes;
+            const orphan = (appState.investments || []).find(i => i.id === FACTURA_REPAIR_ORPHAN_INV && !(appState.inventory || []).some(p => p.id === i.productId));
+            return { items, orphan };
         }
 
-        async function offerLostStockRepair() {
+        async function offerFacturaRepair() {
             if (!isMasterDevice()) return;
-            const fixes = computeLostStockRepair();
-            if (!fixes.length) return;
-            const cashBack = fixes.reduce((s, f) => s + f.money.filter(i => i.source !== 'bank').reduce((a, i) => a + i.amount, 0), 0);
-            const bankBack = fixes.reduce((s, f) => s + f.money.filter(i => i.source === 'bank').reduce((a, i) => a + i.amount, 0), 0);
-            const lines = fixes.map(f => `• ${f.product.name}: hay ${fmtNumber(f.now, 0)}, queda en ${fmtNumber(f.after, 0)}`
-                + (f.batches.length ? ' (vuelve la compra)' : '') + (f.remove > 0 ? ' (se descuenta la merma/venta)' : '')).join('\n');
-            const money = (cashBack ? `\n\nCaja: −$${formatMoney(cashBack)} (lo que pagaste por esas compras y no se descontó)` : '')
-                + (bankBack ? `\nCuenta: −$${formatMoney(bankBack)}` : '');
-            const ok = await showConfirmModal(`⚠️ Se perdieron cambios del ${LOST_STOCK_REPAIR_DATE} en el stock (la PC había dejado de ser la principal).\n\n${lines}${money}\n\n¿Lo arreglo?`);
+            const { items, orphan } = computeFacturaRepair();
+            if (!items.length && !orphan) return;
+            const money = items.reduce((s, it) => s + it.amount + it.extra, 0);
+            const lines = items.map(it => `• ${it.product.name}: +${it.qty}${it.qty >= 100 ? '  ⚠️ ¿seguro? revisalo después' : ''}`).join('\n');
+            const ok = await showConfirmModal(`⚠️ La factura que cargaste no llegó al stock ni a la Caja (la PC no estaba como principal).\n\n¿Lo arreglo?\n\n${lines}\n\nCaja: −$${formatMoney(money)} (lo que pagaste)` + (orphan ? `\n\nLos caramelos super ácidos (producto nuevo) se perdieron: se borra ese registro y los cargás de nuevo.` : ''));
             if (!ok) return;
-            const fresh = computeLostStockRepair(); // por si algo cambió mientras estaba abierta la pregunta
-            let cashOut = 0, bankOut = 0;
-            fresh.forEach(f => {
-                const product = f.product;
+            const again = computeFacturaRepair();
+            let paid = 0;
+            again.items.forEach(it => {
+                const product = (appState.inventory || []).find(p => p.id === it.product.id);
+                if (!product || (product.batches || []).some(b => b.id === it.batchId)) return;
                 if (!Array.isArray(product.batches)) product.batches = [];
-                f.batches.forEach(({ move, inv }) => {
-                    if (product.batches.some(b => b.id === move.refId)) return;
-                    product.batches.push({
-                        id: move.refId,
-                        stock: move.delta,
-                        initialStock: move.delta,
-                        expiry: '',
-                        dateAdded: move.date,
-                        invoiceType: 'black',
-                        source: inv.source || 'cash',
-                        cost: inv.amount > 0 ? inv.amount / move.delta : (product.cost || 0),
-                        updatedAt: new Date().toISOString()
-                    });
-                    if (inv.source === 'bank') bankOut += inv.amount || 0; else cashOut += inv.amount || 0;
-                });
-                let left = f.remove;
-                for (const b of product.batches) {
-                    if (left <= 0.0001) break;
-                    const take = Math.min(b.stock || 0, left);
-                    b.stock = Math.round(((b.stock || 0) - take) * 10000) / 10000;
-                    left -= take;
-                }
-                product.batches = product.batches.filter(b => (b.stock || 0) > 0.0001);
+                product.batches.push({ id: it.batchId, stock: it.qty, initialStock: it.qty, expiry: it.expiry || '', dateAdded: it.date, invoiceType: 'black', source: 'cash', cost: it.amount / it.qty, updatedAt: new Date().toISOString() });
                 product.stock = getProductStock(product);
                 product.updatedAt = new Date().toISOString();
+                paid += it.amount + it.extra;
             });
-            appState.cash = (parseFloat(appState.cash) || 0) - cashOut;
-            appState.bank = (parseFloat(appState.bank) || 0) - bankOut;
+            if (again.orphan) {
+                appState.investments = (appState.investments || []).filter(i => i.id !== again.orphan.id);
+                if (!appState.deletedInvestmentIds) appState.deletedInvestmentIds = [];
+                appState.deletedInvestmentIds.push({ id: again.orphan.id, deletedAt: Date.now() });
+            }
+            appState.cash = (parseFloat(appState.cash) || 0) - paid;
             saveToLocalStorage();
             renderAll();
             syncToFirebase(true, {}, { full: true });
-            console.log('🔧 Reparación de stock perdido:', fresh.map(f => f.product.name + ' ' + f.now + '→' + f.after), 'caja', -cashOut, 'cuenta', -bankOut);
-            showNotification('✅ Stock y plata arreglados y subidos a la nube', 'success', 6000);
+            console.log('🔧 Arreglo factura 30/11:', again.items.length, 'lotes, caja −' + paid);
+            showNotification(`✅ Factura arreglada: ${again.items.length} productos y Caja −$${formatMoney(paid)}`, 'success', 8000);
         }
 
+        // App de escritorio: la marca también se guarda en config.json (main.js). Si el
+        // localStorage la perdió (disco lleno, PC apagada de golpe), se recupera de ahí;
+        // así la PC no pasa sola a secundaria (que pisa el stock y la plata con la nube).
         function isMasterDevice() {
-            return localStorage.getItem('kioscopro-is-master') === '1';
+            let v = null;
+            try { v = localStorage.getItem('kioscopro-is-master'); } catch (_) {}
+            if (v === null && window.kioscoDesktop && window.kioscoDesktop.savedMaster === true) {
+                try { localStorage.setItem('kioscopro-is-master', '1'); } catch (_) {}
+                console.warn('💻 Marca de principal recuperada de la app de escritorio');
+                return true;
+            }
+            return v === '1';
         }
+        // Si ya era principal en el localStorage pero la app todavía no lo tenía guardado
+        try {
+            if (window.kioscoDesktop && window.kioscoDesktop.setMaster && localStorage.getItem('kioscopro-is-master') === '1' && window.kioscoDesktop.savedMaster !== true) {
+                window.kioscoDesktop.setMaster(true).catch(() => {});
+            }
+        } catch (_) {}
 
         // Guarda la contraseña que va a pedir compras-mayorista.html. Viaja dentro del
         // documento base (kioscos/main) -- no es seguridad real (las reglas de Firestore
@@ -38170,7 +38154,7 @@ RESULTADOS:
 
     <div id="app-confirm-modal" class="modal" onkeydown="if(event.key==='Enter'){event.preventDefault();document.getElementById('app-confirm-ok-btn').click();}else if(event.key==='Escape'){document.getElementById('app-confirm-cancel-btn').click();}">
         <div class="bg-white rounded-2xl p-6 max-w-sm w-full mx-4">
-            <p id="app-confirm-message" class="text-gray-800 font-medium mb-6 whitespace-pre-line"></p>
+            <p id="app-confirm-message" class="text-gray-800 font-medium mb-6 whitespace-pre-line max-h-[60vh] overflow-y-auto"></p>
             <div class="flex gap-2">
                 <button id="app-confirm-cancel-btn" class="flex-1 bg-gray-200 text-gray-700 py-3 rounded-xl font-bold">Cancelar</button>
                 <button id="app-confirm-ok-btn" class="flex-1 bg-red-600 text-white py-3 rounded-xl font-bold shadow-lg hover:bg-red-700">Confirmar</button>

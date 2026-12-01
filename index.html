@@ -11276,14 +11276,20 @@
             };
             const lateW = (appState.expenses || []).filter(e => isOwnerWithdrawal(e) && late(e));
             const lateC = (appState.capitalAdjustments || []).filter(a => String(a.id || '').startsWith('ADJ-MANUAL-') && late(a));
-            if (!lateW.length && !lateC.length) return close;
+            // También lo que cambia la plata de ese mes sin ser del dueño: el arqueo de un día
+            // del mes cerrado después (sobrante/faltante, ajustes ADJ-CLOSE-/ADJ-SURPLUS-) y los
+            // gastos con fecha del mes cargados después. Si no, quedaban como ganancia o
+            // pérdida del mes siguiente (pasó el 1/12 con el sobrante del 30/11).
+            const lateAdj = (appState.capitalAdjustments || []).filter(a => /^ADJ-(CLOSE|SURPLUS)-/.test(String(a.id || '')) && late(a));
+            const lateExp = (appState.expenses || []).filter(e => !isOwnerWithdrawal(e) && (e.source === 'cash' || e.source === 'bank') && late(e));
+            if (!lateW.length && !lateC.length && !lateAdj.length && !lateExp.length) return close;
             const sum = list => list.reduce((s, x) => s + (x.amount || 0), 0);
             const goods = sum(lateW.filter(e => e.source === 'owner-goods'));
             const money = sum(lateW) - goods;
             const contrib = sum(lateC);
             return {
                 ...close,
-                cash: (close.cash || 0) - money + contrib,
+                cash: (close.cash || 0) - money + contrib + sum(lateAdj) - sum(lateExp),
                 merchandise: (close.merchandise || 0) - goods,
                 withdrawals: (close.withdrawals || 0) + money + goods,
                 contributions: (close.contributions || 0) + contrib,

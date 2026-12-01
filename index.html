@@ -2783,6 +2783,7 @@
                     <p class="text-indigo-600 text-xs font-bold uppercase">🧑 Retiro del Dueño</p>
                     <p class="text-2xl font-bold text-indigo-800" id="metric-owner-withdraw">$0</p>
                     <p class="text-xs text-indigo-500 mt-1">Lo que sacaste del negocio para vos (sueldo/ganancias) — se registra desde "Retirar Dinero → Dueño/Ganancias". No es un gasto operativo, es un reparto de lo ya ganado.</p>
+                    <button type="button" onclick="openOwnerWithdrawalsModal()" class="mt-2 text-xs font-bold bg-indigo-100 hover:bg-indigo-200 text-indigo-700 px-3 py-1.5 rounded-lg">📋 Ver / eliminar retiros</button>
                 </div>
                 <div class="bg-teal-50 rounded-xl p-4 border border-teal-200">
                     <p class="text-teal-600 text-xs font-bold uppercase">🌱 Ganancia Retenida en el Negocio</p>
@@ -5221,12 +5222,14 @@
                 }
             }, 2000);
             
-            // Prevenir que la rueda del mouse cambie valores en inputs number
-            document.addEventListener('wheel', function(e) {
-                if (document.activeElement && document.activeElement.type === 'number') {
-                    e.preventDefault();
-                }
-            }, { passive: false });
+            // Que la rueda del mouse no cambie valores en inputs number. Antes se cancelaba
+            // la rueda entera mientras hubiera un campo de número seleccionado, y ninguna
+            // ventana bajaba (ej. la calculadora del arqueo). Ahora se suelta el campo y la
+            // página baja normal.
+            document.addEventListener('wheel', function() {
+                const el = document.activeElement;
+                if (el && el.type === 'number') el.blur();
+            }, { passive: true });
             
             // Ventanas largas: ✕ y botones fijos, y que abran desde arriba
             enhanceModals();
@@ -11257,8 +11260,35 @@
             return formatDateISO(new Date(y, m - 1 + delta, 1)).slice(0, 7);
         }
 
+        // El cierre es una foto de ese momento. Un retiro o aporte con fecha de ese mes (o
+        // anterior) cargado DESPUÉS de cerrar no está en la foto, pero sí en los retiros del
+        // mes: la ganancia subía con cada retiro y el "Retiro posible" volvía a ofrecer la
+        // mitad (pasó el 1/12: cierre 08:02, retiros del 30/11 cargados 08:04). Se ajusta la
+        // foto como si el cierre se hubiera hecho después; así también el mes siguiente
+        // arranca con esa plata ya afuera.
         function getMonthlyClose(month) {
-            return (appState.monthlyCloses || []).find(c => c.month === month) || null;
+            const close = (appState.monthlyCloses || []).find(c => c.month === month) || null;
+            if (!close || close.manual || !close.closedAt) return close;
+            const { to } = capitalMonthRange(month);
+            const late = x => {
+                const t = x.timestamp || parseInt(String(x.id || '').replace(/^\D+/, ''), 10) || 0;
+                return !!x.date && x.date <= to && t > close.closedAt;
+            };
+            const lateW = (appState.expenses || []).filter(e => isOwnerWithdrawal(e) && late(e));
+            const lateC = (appState.capitalAdjustments || []).filter(a => String(a.id || '').startsWith('ADJ-MANUAL-') && late(a));
+            if (!lateW.length && !lateC.length) return close;
+            const sum = list => list.reduce((s, x) => s + (x.amount || 0), 0);
+            const goods = sum(lateW.filter(e => e.source === 'owner-goods'));
+            const money = sum(lateW) - goods;
+            const contrib = sum(lateC);
+            return {
+                ...close,
+                cash: (close.cash || 0) - money + contrib,
+                merchandise: (close.merchandise || 0) - goods,
+                withdrawals: (close.withdrawals || 0) + money + goods,
+                contributions: (close.contributions || 0) + contrib,
+                lateAdjusted: true
+            };
         }
 
         function getRotationCloseSummary(month) {
@@ -11403,7 +11433,7 @@
                 const notes = [];
                 if (m.leftInvested > 0) notes.push(money(m.leftInvested) + ' de tu retiro quedó invertido de tu parte.');
                 if (isCurrent && inv.overInvested > 0) notes.push('Este mes invertiste ' + money(inv.overInvested) + ' más de lo que permitía la ganancia.');
-                if (isCurrent && flows.withdrawals > m.plannedWithdrawal) notes.push('Ya retiraste ' + money(flows.withdrawals - m.plannedWithdrawal) + ' más de lo planificado.');
+                if (flows.withdrawals > m.plannedWithdrawal + 1) notes.push('Ya retiraste ' + money(flows.withdrawals - m.plannedWithdrawal) + ' más de lo planificado.');
                 if (d.merchandise.amount !== 0 && start.merchandise > 0) notes.push('La mercadería ' + (d.merchandise.amount > 0 ? 'creció ' : 'bajó ') + money(Math.abs(d.merchandise.amount)) + ' (' + num(Math.abs(d.merchandise.amount) / start.merchandise * 100) + '%).');
                 if (equipmentDebt > 0) notes.push('Hay deuda de equipos con mercadería por ' + money(equipmentDebt) + '.');
                 notes.push(stockText + ': tenés ' + num(stock.daysOfStock) + ' y el objetivo es ' + settings.stockDaysTarget + '.');
@@ -23625,6 +23655,64 @@
             if (e.type === 'withdrawal' && e.withdrawalType === 'owner') return true;
             return /due[ñn]o/i.test(e.concept || '');
         }
+
+        // Lista de retiros del dueño (Análisis → "Retiro del Dueño") con botón para borrar.
+        // Borrar usa deleteExpense: devuelve la plata a Caja/Cuenta. Los retiros de
+        // mercadería (OWNERGOODS-) se deshacen desde Consumo del dueño.
+        function openOwnerWithdrawalsModal() {
+            let modal = document.getElementById('owner-withdrawals-modal');
+            if (!modal) {
+                modal = document.createElement('div');
+                modal.id = 'owner-withdrawals-modal';
+                modal.className = 'modal';
+                modal.addEventListener('click', e => { if (e.target === modal) closeOwnerWithdrawalsModal(); });
+                // Antes de la confirmación (mismo z-index): si no, el "¿Eliminar?" quedaba tapado
+                const confirmModal = document.getElementById('app-confirm-modal');
+                if (confirmModal && confirmModal.parentNode) confirmModal.parentNode.insertBefore(modal, confirmModal);
+                else document.body.appendChild(modal);
+            }
+            const list = (appState.expenses || []).filter(isOwnerWithdrawal)
+                .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')) || (b.timestamp || 0) - (a.timestamp || 0));
+            const total = list.reduce((s, e) => s + (e.amount || 0), 0);
+            const srcLabel = e => e.source === 'cash' ? '💵 Caja' : e.source === 'bank' ? '🏦 Cuenta' : e.source === 'owner-goods' ? '📦 Mercadería' : '';
+            const rows = list.map(e => {
+                const goods = String(e.id).startsWith('OWNERGOODS-');
+                return `<div class="flex items-center gap-2 p-2 bg-gray-50 rounded-lg border text-sm">
+                    <div class="flex-1 min-w-0">
+                        <p class="font-medium text-gray-800 break-words">${escapeHtml(e.concept || 'Retiro')}</p>
+                        <p class="text-xs text-gray-500">${escapeHtml(e.date || '')} · ${srcLabel(e)}</p>
+                    </div>
+                    <span class="font-bold text-indigo-800 shrink-0">$${formatMoney(e.amount || 0)}</span>
+                    ${goods
+                        ? '<span class="text-[11px] text-gray-400 shrink-0 w-20 text-right">Desde Consumo del dueño</span>'
+                        : `<button type="button" onclick="deleteOwnerWithdrawal('${escapeHtml(e.id)}')" class="shrink-0 text-red-600 hover:bg-red-50 px-2 py-1 rounded-lg" title="Eliminar (devuelve la plata)"><i class="fas fa-trash"></i></button>`}
+                </div>`;
+            }).join('');
+            modal.innerHTML = `<div class="bg-white rounded-2xl p-6 max-w-lg w-full mx-4 max-h-[90vh] overflow-y-auto">
+                <div class="flex justify-between items-center mb-1">
+                    <h3 class="text-xl font-bold text-indigo-700">🧑 Retiros del dueño</h3>
+                    <button type="button" onclick="closeOwnerWithdrawalsModal()" class="text-gray-400 hover:text-gray-600"><i class="fas fa-times text-xl"></i></button>
+                </div>
+                <p class="text-xs text-gray-500 mb-3">${list.length} retiro${list.length === 1 ? '' : 's'} · Total $${formatMoney(total)}. Al eliminar uno, la plata vuelve a Caja o Cuenta.</p>
+                <div class="space-y-1.5">${rows || '<p class="text-sm text-gray-400 text-center py-4">No hay retiros del dueño</p>'}</div>
+                <button type="button" onclick="closeOwnerWithdrawalsModal()" class="w-full mt-4 bg-gray-200 text-gray-700 py-3 rounded-xl font-bold">Cerrar</button>
+            </div>`;
+            modal.classList.add('active');
+        }
+        window.openOwnerWithdrawalsModal = openOwnerWithdrawalsModal;
+
+        function closeOwnerWithdrawalsModal() {
+            document.getElementById('owner-withdrawals-modal')?.classList.remove('active');
+        }
+        window.closeOwnerWithdrawalsModal = closeOwnerWithdrawalsModal;
+
+        async function deleteOwnerWithdrawal(expenseId) {
+            const exp = (appState.expenses || []).find(e => e.id === expenseId);
+            if (!exp) return;
+            await deleteExpense(expenseId, exp.date);
+            if (document.getElementById('owner-withdrawals-modal')?.classList.contains('active')) openOwnerWithdrawalsModal();
+        }
+        window.deleteOwnerWithdrawal = deleteOwnerWithdrawal;
 
         function calculateFinancialMetrics() {
             try {

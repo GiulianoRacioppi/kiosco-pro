@@ -11280,7 +11280,11 @@
             // del mes cerrado después (sobrante/faltante, ajustes ADJ-CLOSE-/ADJ-SURPLUS-) y los
             // gastos con fecha del mes cargados después. Si no, quedaban como ganancia o
             // pérdida del mes siguiente (pasó el 1/12 con el sobrante del 30/11).
-            const lateAdj = (appState.capitalAdjustments || []).filter(a => /^ADJ-(CLOSE|SURPLUS)-/.test(String(a.id || '')) && late(a));
+            // Arqueos con el cambio real guardado (balanceChange): se usa ese; los demás, sus ajustes
+            const lateCounts = (appState.cashCounts || []).filter(c => c.balanceChange && c.balanceChange.at > close.closedAt && c.date && c.date <= to);
+            const countedDates = new Set(lateCounts.map(c => c.date));
+            const lateAdj = (appState.capitalAdjustments || []).filter(a => /^ADJ-(CLOSE|SURPLUS)-/.test(String(a.id || '')) && late(a) && !countedDates.has(a.date))
+                .concat(lateCounts.map(c => ({ amount: (c.balanceChange.cash || 0) + (c.balanceChange.bank || 0) })));
             const lateExp = (appState.expenses || []).filter(e => !isOwnerWithdrawal(e) && (e.source === 'cash' || e.source === 'bank') && late(e));
             if (!lateW.length && !lateC.length && !lateAdj.length && !lateExp.length) return close;
             const sum = list => list.reduce((s, x) => s + (x.amount || 0), 0);
@@ -25233,6 +25237,7 @@
 
             // Si el cierre ya existía (edición), revertir sus efectos previos para no duplicarlos
             const previousAdjustment = getCloseAdjustment(targetDate);
+            const balancesBefore = { cash: appState.cash || 0, bank: appState.bank || 0 };
 
             // Ajustar saldos reales de caja y banco al monto contado (solo si es el día activo;
             // para fechas pasadas los saldos se recalculan más abajo con los ajustes de cierre)
@@ -25251,7 +25256,15 @@
                 appState.cash += adjustment.cash - previousAdjustment.cash;
                 appState.bank += adjustment.bank - previousAdjustment.bank;
             }
-            
+            // Cuánto cambió de verdad la plata con este cierre (puede no ser igual a la
+            // diferencia contra lo esperado si el saldo ya venía corrido). Lo usa Capital
+            // cuando el cierre del mes se hizo antes que este arqueo (getMonthlyClose).
+            record.balanceChange = {
+                cash: Math.round(((appState.cash || 0) - balancesBefore.cash) * 100) / 100,
+                bank: Math.round(((appState.bank || 0) - balancesBefore.bank) * 100) / 100,
+                at: record.timestamp
+            };
+
             saveToLocalStorage();
             renderAll();
             renderCashflow();

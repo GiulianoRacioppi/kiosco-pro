@@ -2125,10 +2125,12 @@
                 </div>
                 <div id="losses-list-content" class="hidden">
                     <div class="px-6 pb-6">
+                        <div id="losses-bulk-bar" class="mb-2"></div>
                         <div class="overflow-x-auto">
                             <table class="w-full">
                                 <thead class="bg-red-50">
                                     <tr>
+                                        <th class="pl-4 py-3 w-8"><input type="checkbox" id="losses-select-all" title="Tildar todos los que se ven" onchange="selectAllRecords('loss', this.checked)" class="w-4 h-4 cursor-pointer"></th>
                                         <th class="px-4 py-3 text-left text-xs font-medium text-red-600 uppercase">Fecha</th>
                                         <th class="px-4 py-3 text-left text-xs font-medium text-red-600 uppercase">Producto</th>
                                         <th class="px-4 py-3 text-center text-xs font-medium text-red-600 uppercase">Cantidad</th>
@@ -2160,10 +2162,12 @@
                 </div>
                 <div id="found-stock-list-content" class="hidden">
                     <div class="px-6 pb-6">
+                        <div id="found-stock-bulk-bar" class="mb-2"></div>
                         <div class="overflow-x-auto">
                             <table class="w-full">
                                 <thead class="bg-green-50">
                                     <tr>
+                                        <th class="pl-4 py-3 w-8"><input type="checkbox" id="found-stock-select-all" title="Tildar todos los que se ven" onchange="selectAllRecords('found', this.checked)" class="w-4 h-4 cursor-pointer"></th>
                                         <th class="px-4 py-3 text-left text-xs font-medium text-green-600 uppercase">Fecha</th>
                                         <th class="px-4 py-3 text-left text-xs font-medium text-green-600 uppercase">Producto</th>
                                         <th class="px-4 py-3 text-center text-xs font-medium text-green-600 uppercase">Cantidad</th>
@@ -7703,6 +7707,7 @@
                     if (ticketBtn) ticketBtn.classList.add('hidden');
                     if (ticketSection) ticketSection.classList.add('hidden');
                 } else {
+                    const linePromo = getCartLinePromoDiscounts();
                     cartContainer.innerHTML = appState.cart.map((item, index) => {
                         // Agregado con ingredientes: se muestra dentro del renglón de su producto
                         if (item.toppingParentKey && appState.cart.some(p => p.lineKey === item.toppingParentKey && !p.toppingParentKey)) return '';
@@ -7720,7 +7725,7 @@
                             <div class="sale-item flex justify-between items-center p-3 rounded-lg border border-green-200 bg-green-50">
                                 <div class="flex-1">
                                     <p class="font-bold text-gray-800"><i class="fas fa-pen-square text-green-600 mr-1"></i>${escapeHtml(item.name || 'Ítem manual')}</p>
-                                    <p class="text-sm text-gray-500">$${formatMoney(price)} c/u</p>
+                                    <p class="text-sm text-gray-500">$${formatMoney(price)} c/u · <span class="font-bold text-gray-800">Subtotal $${formatMoney(subtotal)}</span></p>
                                     <p class="text-xs text-green-600 font-medium">Sin stock</p>
                                 </div>
                                 <div class="flex items-center gap-3">
@@ -7805,7 +7810,12 @@
                             <div class="flex-1">
                                 <p class="font-bold text-gray-800">${escapeHtml(item.name || 'Producto')}${item.isSpecialPrice ? ' <span class="text-[10px] bg-amber-200 text-amber-800 px-1.5 py-0.5 rounded-full font-bold align-middle">🏷️ Precio especial</span>' : ''}</p>
                                 ${toppingNames.length ? `<p class="text-xs text-teal-600">+ ${escapeHtml(toppingNames.join(', '))}</p>` : ''}
-                                <p class="text-sm text-gray-500">$${formatMoney(price)} c/u</p>
+                                ${(() => {
+                                    const disc = linePromo ? (linePromo.byIndex.get(index) || 0) : 0;
+                                    if (disc < 0.005) return `<p class="text-sm text-gray-500">$${formatMoney(price)} c/u · <span class="font-bold text-gray-800">Subtotal $${formatMoney(subtotal)}</span></p>`;
+                                    return `<p class="text-sm text-gray-500">$${formatMoney(price)} c/u · Subtotal <span class="line-through">$${formatMoney(subtotal)}</span> <span class="font-bold text-green-700">$${formatMoney(subtotal - disc)}</span></p>
+                                        <p class="text-xs text-green-700 font-medium">🎁 ${escapeHtml(linePromo.label)}</p>`;
+                                })()}
                                 <p class="text-xs ${stockColor} font-medium">${stockText}</p>
                             </div>
                             <div class="flex items-center gap-3">
@@ -8569,6 +8579,37 @@
                 if (product) item.price = product.salePrice || 0;
                 item.isSpecialPrice = false;
             });
+        }
+
+        // Descuento del combo/promo que gana, repartido entre los renglones del carrito que
+        // entran en esa promo (para mostrar el subtotal de cada renglón con el combo).
+        // Devuelve null si no hay promo con productos elegidos o si gana un ticket.
+        // label: nombre de la promo y, si se puede contar, cuántos combos entran.
+        function getCartLinePromoDiscounts() {
+            const cart = appState.cart || [];
+            if (!cart.length) return null;
+            const subtotal = cart.reduce((sum, item) => sum + (item.price * item.quantity), 0);
+            const res = calculateActivePromoDiscount(subtotal);
+            if (!res.promoId || !(res.discount > 0)) return null;
+            if (appState.appliedTicket) {
+                const t = calculateTicketDiscount(appState.appliedTicket, subtotal);
+                if (t.discount > res.discount) return null;
+            }
+            const promo = (appState.promotions || []).find(p => p.id === res.promoId);
+            if (!promo || !promo.productIds || !promo.productIds.length) return null; // promo de todo el carrito: va solo en el total
+            const idx = [];
+            cart.forEach((item, i) => { if (promo.productIds.includes(item.productId)) idx.push(i); });
+            const base = idx.reduce((sum, i) => sum + cart[i].price * cart[i].quantity, 0);
+            if (!(base > 0)) return null;
+            const byIndex = new Map();
+            idx.forEach(i => byIndex.set(i, res.discount * (cart[i].price * cart[i].quantity) / base));
+            const qty = idx.reduce((sum, i) => sum + (cart[i].quantity || 0), 0);
+            let sets = 0;
+            if (promo.type === 'pack') sets = Math.floor(qty / (promo.packQty || 2));
+            else if (promo.type === '2x1') sets = Math.floor(qty / 2);
+            else if (promo.type === 'bogo') sets = Math.floor(qty / (promo.bogoBuy || 2));
+            const label = (promo.name || 'Promo') + (sets > 0 ? ' × ' + sets : '');
+            return { byIndex, label };
         }
 
         function updateCartTotals() {
@@ -18038,27 +18079,87 @@
             </div>`;
         }
 
+        // Línea de la factura que es un gasto: se carga todo acá (concepto, monto, categoría,
+        // factura sí/no, Caja/Cuenta, fecha, extraordinario) y se registra sin abrir otra ventana.
+        // Lo elegido queda en el item (exp*), así no se pierde al redibujar.
+        function ensureScanExpenseDefaults(item) {
+            if (item.expConcept == null) item.expConcept = item.rawName || '';
+            if (item.expAmount == null) item.expAmount = Math.round((item.qty || 1) * (item.unitPrice || 0) * 100) / 100;
+            if (item.expCategory == null) item.expCategory = suggestExpenseCategory(item.rawName || '') || '';
+            if (item.expHasInvoice == null) item.expHasInvoice = (item.invoiceType || scanInvoiceLastInvoiceType) === 'white';
+            if (item.expSource == null) item.expSource = (item.paymentMethod || scanInvoiceLastPaymentMethod) === 'bank' ? 'bank' : 'cash';
+            if (item.expDate == null) item.expDate = formatDateISO(appState.activeDate || new Date());
+            if (item.expExtraordinary == null) item.expExtraordinary = false;
+        }
+
         function renderScanExpenseCard(item) {
-            const total = Math.round((item.qty || 1) * (item.unitPrice || 0) * 100) / 100;
+            ensureScanExpenseDefaults(item);
+            const id = item.localId;
+            const cats = EXPENSE_CATEGORIES.includes(item.expCategory) || !item.expCategory ? EXPENSE_CATEGORIES : [...EXPENSE_CATEGORIES, item.expCategory];
+            const btn = (on, onCls) => 'py-1 px-2.5 rounded-lg border-2 text-[11px] font-medium ' + (on ? onCls + ' font-bold' : 'border-gray-200 text-gray-500');
             return `
-            <div id="scanitem-card-${item.localId}" class="border rounded-xl p-2 space-y-1">
+            <div id="scanitem-card-${id}" class="border rounded-xl p-2 space-y-1.5">
                 <div class="flex justify-between items-start gap-2">
                     <p class="text-[11px] text-gray-400 flex-1">Factura decía: "${escapeHtml(item.rawName)}"</p>
                     <div class="flex gap-2">
-                        <button onclick="setScanItemType('${item.localId}', 'stock')" class="text-[10px] text-gray-400 hover:text-indigo-600">📦 Es stock</button>
-                        <button onclick="setScanItemType('${item.localId}', 'new')" class="text-[10px] text-gray-400 hover:text-green-600">🆕 Es nuevo</button>
-                        <button onclick="discardScanItem('${item.localId}')" class="text-gray-400 px-1" title="Descartar esta línea">✕</button>
+                        <button onclick="setScanItemType('${id}', 'stock')" class="text-[10px] text-gray-400 hover:text-indigo-600">📦 Es stock</button>
+                        <button onclick="setScanItemType('${id}', 'new')" class="text-[10px] text-gray-400 hover:text-green-600">🆕 Es nuevo</button>
+                        <button onclick="discardScanItem('${id}')" class="text-gray-400 px-1" title="Descartar esta línea">✕</button>
                     </div>
                 </div>
-                <div class="flex gap-2 items-end">
-                    <div class="flex-1">
-                        <label class="block text-[10px] text-gray-400 uppercase">Monto total del gasto</label>
-                        <input type="number" min="0" step="any" id="scanitem-expense-${item.localId}" value="${total}" class="w-full border rounded-lg px-2 py-1 text-center">
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <div class="sm:col-span-2">
+                        <label class="block text-[10px] text-gray-400 uppercase">Concepto</label>
+                        <input type="text" value="${escapeHtml(item.expConcept)}" oninput="setScanExpenseField('${id}', 'expConcept', this.value)" class="w-full border rounded-lg px-2 py-1 text-sm">
                     </div>
-                    <button onclick="confirmScanItemAsExpense('${item.localId}')" class="bg-red-600 hover:bg-red-700 text-white px-3 py-2 rounded-lg font-bold text-sm shrink-0">Registrar Gasto</button>
+                    <div>
+                        <label class="block text-[10px] text-gray-400 uppercase">Monto total del gasto</label>
+                        <input type="number" min="0" step="any" id="scanitem-expense-${id}" value="${item.expAmount}" oninput="setScanExpenseField('${id}', 'expAmount', this.value)" class="w-full border rounded-lg px-2 py-1 text-center font-bold">
+                    </div>
+                    <div>
+                        <label class="block text-[10px] text-gray-400 uppercase">Categoría</label>
+                        <select onchange="setScanExpenseField('${id}', 'expCategory', this.value)" class="w-full border rounded-lg px-2 py-1 text-sm ${item.expCategory ? '' : 'border-red-400'}">
+                            <option value="">Elegí una categoría</option>
+                            ${cats.map(c => '<option value="' + escapeHtml(c) + '"' + (c === item.expCategory ? ' selected' : '') + '>' + escapeHtml(c) + '</option>').join('')}
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-[10px] text-gray-400 uppercase">Fecha</label>
+                        <input type="date" value="${item.expDate}" onchange="setScanExpenseField('${id}', 'expDate', this.value)" class="w-full border rounded-lg px-2 py-1 text-sm">
+                    </div>
+                    <div class="flex items-end">
+                        <label class="flex items-center gap-1.5 text-[11px] text-gray-600 cursor-pointer pb-1.5"><input type="checkbox" ${item.expExtraordinary ? 'checked' : ''} onchange="setScanExpenseField('${id}', 'expExtraordinary', this.checked)"> Extraordinario (no se repite)</label>
+                    </div>
+                </div>
+                <div class="flex gap-1.5 flex-wrap items-center">
+                    <span class="text-[10px] text-gray-400 uppercase mr-0.5">¿Con factura?</span>
+                    <button onclick="setScanExpenseToggle('${id}', 'expHasInvoice', true)" class="${btn(item.expHasInvoice, 'border-blue-500 bg-blue-50 text-blue-700')}"><i class="fas fa-file-invoice"></i> Sí</button>
+                    <button onclick="setScanExpenseToggle('${id}', 'expHasInvoice', false)" class="${btn(!item.expHasInvoice, 'border-gray-700 bg-gray-100 text-gray-800')}"><i class="fas fa-eye-slash"></i> No</button>
+                    <span class="text-[10px] text-gray-400 uppercase ml-2 mr-0.5">Sale de</span>
+                    <button onclick="setScanExpenseToggle('${id}', 'expSource', 'cash')" class="${btn(item.expSource === 'cash', 'border-green-500 bg-green-50 text-green-700')}">💵 Caja</button>
+                    <button onclick="setScanExpenseToggle('${id}', 'expSource', 'bank')" class="${btn(item.expSource === 'bank', 'border-blue-500 bg-blue-50 text-blue-700')}">🏦 Cuenta</button>
+                    <button onclick="confirmScanItemAsExpense('${id}')" class="ml-auto bg-red-600 hover:bg-red-700 text-white px-3 py-1.5 rounded-lg font-bold text-sm">Registrar Gasto</button>
                 </div>
             </div>`;
         }
+
+        // Campos de texto/número/fecha: se guardan sin redibujar (no se pierde el foco)
+        function setScanExpenseField(localId, field, value) {
+            const item = scanInvoiceItems.find(i => i.localId === localId);
+            if (!item) return;
+            item[field] = value;
+            if (field === 'expCategory') renderScanInvoiceItems();
+        }
+        window.setScanExpenseField = setScanExpenseField;
+
+        // Botones Sí/No y Caja/Cuenta: se redibuja para marcar el elegido
+        function setScanExpenseToggle(localId, field, value) {
+            const item = scanInvoiceItems.find(i => i.localId === localId);
+            if (!item) return;
+            item[field] = value;
+            renderScanInvoiceItems();
+        }
+        window.setScanExpenseToggle = setScanExpenseToggle;
 
         function setScanItemType(localId, type) {
             const item = scanInvoiceItems.find(i => i.localId === localId);
@@ -18730,14 +18831,22 @@
         function confirmScanItemAsExpense(localId) {
             const item = scanInvoiceItems.find(i => i.localId === localId);
             if (!item) return;
-            const amountInput = document.getElementById('scanitem-expense-' + localId);
-            const amount = amountInput ? (parseFloat(amountInput.value) || 0) : Math.round((item.qty || 1) * (item.unitPrice || 0) * 100) / 100;
-            scanInvoiceReturnPending = true;
-            closeScanInvoiceModal();
-            openExpenseModal();
-            document.getElementById('expense-concept').value = item.rawName;
-            document.getElementById('expense-amount').value = amount;
+            ensureScanExpenseDefaults(item);
+            const result = registerNewExpense({
+                concept: String(item.expConcept || '').trim(),
+                amount: parseFloat(item.expAmount),
+                source: item.expSource,
+                date: item.expDate,
+                hasInvoice: !!item.expHasInvoice,
+                category: item.expCategory,
+                extraordinary: !!item.expExtraordinary
+            });
+            if (result.error) { showNotification(result.error, 'error'); return; }
             scanInvoiceItems = scanInvoiceItems.filter(i => i.localId !== localId);
+            saveToLocalStorage();
+            renderAll();
+            renderScanInvoiceItems();
+            showNotification('Gasto registrado: ' + result.expense.concept + ' $' + formatMoney(result.expense.amount) + ' (' + result.expense.category + ', ' + (result.expense.hasInvoice ? 'con factura' : 'sin factura') + ', ' + (result.expense.source === 'bank' ? 'Cuenta' : 'Caja') + ')', 'success');
         }
         window.confirmScanItemAsExpense = confirmScanItemAsExpense;
 
@@ -26930,12 +27039,20 @@
         
         async function deleteFoundStock(foundId) {
             if (!(await showConfirmModal('¿Eliminar este registro de stock gratis? El stock será descontado del producto.'))) return;
-            
-            const idx = appState.foundStock.findIndex(f => f.id === foundId);
-            if (idx === -1) {
+            if (!removeFoundStockRecord(foundId)) {
                 showNotification('Registro no encontrado', 'error');
                 return;
             }
+            recordSelection('found').delete(foundId);
+            saveToLocalStorage();
+            renderAll();
+            showNotification('Registro eliminado y stock descontado', 'success');
+        }
+
+        // Borra un registro de stock gratis y descuenta ese stock (sin preguntar ni guardar)
+        function removeFoundStockRecord(foundId) {
+            const idx = appState.foundStock.findIndex(f => f.id === foundId);
+            if (idx === -1) return false;
             
             const found = appState.foundStock[idx];
             const product = appState.inventory.find(p => p.id === found.productId);
@@ -26960,9 +27077,7 @@
             }
             
             appState.foundStock.splice(idx, 1);
-            saveToLocalStorage();
-            renderAll();
-            showNotification('Registro eliminado y stock descontado', 'success');
+            return true;
         }
         
         function toggleFoundStockExpanded() {
@@ -26979,9 +27094,10 @@
             const sorted = [...foundStock].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
             
             if (countEl) countEl.textContent = `${sorted.length} registros`;
+            renderRecordBulkBar('found');
             
             if (sorted.length === 0) {
-                tbody.innerHTML = '<tr><td colspan="7" class="text-center py-8 text-gray-400">No hay registros de stock gratis</td></tr>';
+                tbody.innerHTML = '<tr><td colspan="8" class="text-center py-8 text-gray-400">No hay registros de stock gratis</td></tr>';
                 return;
             }
             
@@ -27015,6 +27131,7 @@
                     currentDate = foundDate;
                     html += `
                         <tr class="bg-gray-100">
+                            <td class="pl-4 py-1"><input type="checkbox" ${dayAllSelected('found', foundDate) ? 'checked' : ''} onchange="selectDayRecords('found', '${foundDate}', this.checked)" title="Tildar todo el día" class="w-4 h-4 cursor-pointer"></td>
                             <td colspan="7" class="px-4 py-1 text-xs font-bold text-gray-500 uppercase tracking-wider">${foundDate}</td>
                         </tr>
                     `;
@@ -27028,7 +27145,8 @@
                     ? `<span class="px-2 py-1 rounded-full text-xs font-bold bg-indigo-100 text-indigo-700" title="Ya no cuenta como ganancia por stock gratis: se registró como gasto real en Inversiones">💳 Compra real</span>`
                     : `<span class="px-2 py-1 rounded-full text-xs font-bold ${reasonClasses[reason] || reasonClasses.other}">${reasonLabels[reason] || 'Otro'}</span>`;
                 html += `
-                    <tr>
+                    <tr class="${recordSelection('found').has(found.id) ? 'bg-red-50' : ''}">
+                        <td class="pl-4 py-3"><input type="checkbox" ${recordSelection('found').has(found.id) ? 'checked' : ''} onchange="toggleRecordSelect('found', '${found.id}', this.checked)" class="w-4 h-4 cursor-pointer"></td>
                         <td class="px-4 py-3 text-sm text-gray-600">${found.date || '-'}</td>
                         <td class="px-4 py-3 font-medium text-gray-900">${escapeHtml(found.productName || '-')}</td>
                         <td class="px-4 py-3 text-center font-bold text-gray-700">${found.grams ? Math.round(found.grams) + 'g' : (found.quantity || 0)}</td>
@@ -27049,7 +27167,7 @@
             if (sorted.length > 10) {
                 html += `
                     <tr>
-                        <td colspan="7" class="text-center py-3">
+                        <td colspan="8" class="text-center py-3">
                             <button onclick="toggleFoundStockExpanded()" class="text-green-600 text-sm font-bold hover:underline">
                                 ${window.foundStockExpanded ? '▲ Mostrar menos' : '▼ Mostrar más (' + (sorted.length - 10) + ' más)'}
                             </button>
@@ -27059,6 +27177,8 @@
             }
             
             tbody.innerHTML = html;
+            const selAll = document.getElementById('found-stock-select-all');
+            if (selAll) selAll.checked = displayItems.length > 0 && displayItems.every(x => recordSelection('found').has(x.id));
         }
 
         // ==================== MERMAS / PÉRDIDAS ====================
@@ -27894,6 +28014,33 @@
             if (btnNo) btnNo.className = 'flex-1 py-2 rounded-lg border-2 text-sm font-medium ' + (!hasInvoice ? 'border-gray-500 bg-gray-100 text-gray-700' : 'border-gray-200 text-gray-500');
         }
 
+        // Alta de un gasto nuevo: valida, descuenta de Caja/Cuenta y lo agrega. No guarda ni redibuja.
+        // La usan el modal de Registrar Gasto y las líneas de gasto de Escanear factura.
+        function registerNewExpense({ concept, amount, source, date, hasInvoice, category, extraordinary }) {
+            if (!concept) return { error: 'Ingresá un concepto' };
+            if (!amount || amount <= 0) return { error: 'Ingresá un monto válido' };
+            if (!category) return { error: 'Elegí una categoría' };
+            source = source === 'bank' ? 'bank' : 'cash';
+            if (source === 'cash' && amount > appState.cash) return { error: 'Fondos insuficientes en caja' };
+            if (source === 'bank' && amount > appState.bank) return { error: 'Fondos insuficientes en cuenta bancaria' };
+            if (source === 'cash') appState.cash -= amount;
+            else appState.bank -= amount;
+            const expense = {
+                id: 'EXP-' + Date.now() + '-' + Math.random().toString(36).substr(2, 4),
+                date: date || formatDateISO(appState.activeDate || new Date()),
+                concept,
+                amount,
+                source,
+                type: 'expense',
+                hasInvoice: !!hasInvoice,
+                category,
+                extraordinary: !!extraordinary,
+                timestamp: Date.now()
+            };
+            appState.expenses.push(expense);
+            return { expense };
+        }
+
         function saveExpense() {
             const id = document.getElementById('expense-edit-id').value;
             const concept = document.getElementById('expense-concept').value.trim();
@@ -27959,33 +28106,8 @@
                 showNotification('Gasto actualizado', 'success');
             } else {
                 // NUEVO
-                if (source === 'cash' && amount > appState.cash) {
-                    showNotification('Fondos insuficientes en caja', 'error');
-                    return;
-                }
-                if (source === 'bank' && amount > appState.bank) {
-                    showNotification('Fondos insuficientes en cuenta bancaria', 'error');
-                    return;
-                }
-
-                if (source === 'cash') {
-                    appState.cash -= amount;
-                } else {
-                    appState.bank -= amount;
-                }
-
-                appState.expenses.push({
-                    id: 'EXP-' + Date.now(),
-                    date: date,
-                    concept: concept,
-                    amount: amount,
-                    source: source,
-                    type: 'expense',
-                    hasInvoice: hasInvoice,
-                    category,
-                    extraordinary,
-                    timestamp: Date.now()
-                });
+                const result = registerNewExpense({ concept, amount, source, date, hasInvoice, category, extraordinary });
+                if (result.error) { showNotification(result.error, 'error'); return; }
 
                 saveToLocalStorage();
                 renderAll();
@@ -28723,9 +28845,10 @@
             const sorted = [...losses].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
             
             if (countEl) countEl.textContent = `${sorted.length} registros`;
+            renderRecordBulkBar('loss');
             
             if (sorted.length === 0) {
-                tbody.innerHTML = '<tr><td colspan="7" class="text-center py-8 text-gray-400">No hay mermas registradas</td></tr>';
+                tbody.innerHTML = '<tr><td colspan="8" class="text-center py-8 text-gray-400">No hay mermas registradas</td></tr>';
                 return;
             }
             
@@ -28761,13 +28884,15 @@
                     currentDate = lossDate;
                     html += `
                         <tr class="bg-gray-100">
+                            <td class="pl-4 py-1"><input type="checkbox" ${dayAllSelected('loss', lossDate) ? 'checked' : ''} onchange="selectDayRecords('loss', '${lossDate}', this.checked)" title="Tildar todo el día" class="w-4 h-4 cursor-pointer"></td>
                             <td colspan="7" class="px-4 py-1 text-xs font-bold text-gray-500 uppercase tracking-wider">${lossDate}</td>
                         </tr>
                     `;
                 }
                 const reason = loss.reason || 'other';
                 html += `
-                    <tr>
+                    <tr class="${recordSelection('loss').has(loss.id) ? 'bg-red-50' : ''}">
+                        <td class="pl-4 py-3"><input type="checkbox" ${recordSelection('loss').has(loss.id) ? 'checked' : ''} onchange="toggleRecordSelect('loss', '${loss.id}', this.checked)" class="w-4 h-4 cursor-pointer"></td>
                         <td class="px-4 py-3 text-sm text-gray-600">${loss.date || '-'}</td>
                         <td class="px-4 py-3 font-medium text-gray-900">${escapeHtml(loss.productName || '-')}</td>
                         <td class="px-4 py-3 text-center font-bold text-gray-700">${loss.grams ? Math.round(loss.grams) + 'g' : (loss.quantity || 0)}</td>
@@ -28789,7 +28914,7 @@
             if (sorted.length > 10) {
                 html += `
                     <tr>
-                        <td colspan="7" class="text-center py-3">
+                        <td colspan="8" class="text-center py-3">
                             <button onclick="toggleLossesExpanded()" class="text-blue-600 text-sm font-bold hover:underline">
                                 ${window.lossesExpanded ? '▲ Mostrar menos' : '▼ Mostrar más (' + (sorted.length - 10) + ' más)'}
                             </button>
@@ -28799,16 +28924,26 @@
             }
             
             tbody.innerHTML = html;
+            const selAll = document.getElementById('losses-select-all');
+            if (selAll) selAll.checked = displayItems.length > 0 && displayItems.every(x => recordSelection('loss').has(x.id));
         }
         
         async function deleteLoss(lossId) {
             if (!(await showConfirmModal('¿Eliminar esta merma? El stock será devuelto al producto.'))) return;
-            
-            const idx = appState.losses.findIndex(l => l.id === lossId);
-            if (idx === -1) {
+            if (!removeLossRecord(lossId)) {
                 showNotification('Merma no encontrada', 'error');
                 return;
             }
+            recordSelection('loss').delete(lossId);
+            saveToLocalStorage();
+            renderAll();
+            showNotification('Merma eliminada y stock devuelto', 'success');
+        }
+
+        // Borra una merma y devuelve el stock (sin preguntar ni guardar)
+        function removeLossRecord(lossId) {
+            const idx = appState.losses.findIndex(l => l.id === lossId);
+            if (idx === -1) return false;
             
             const loss = appState.losses[idx];
             const product = appState.inventory.find(p => p.id === loss.productId);
@@ -28879,10 +29014,79 @@
             }
             
             appState.losses.splice(idx, 1);
+            return true;
+        }
+
+        // ===== Borrar varias mermas / registros de stock gratis juntos =====
+        const recordSelections = { loss: new Set(), found: new Set() };
+        function recordSelection(kind) { return recordSelections[kind]; }
+        function recordList(kind) { return kind === 'loss' ? (appState.losses || []) : (appState.foundStock || []); }
+        function rerenderRecordList(kind) { if (kind === 'loss') renderLossesHistory(); else renderFoundStockHistory(); }
+        function toggleRecordSelect(kind, id, on) {
+            if (on) recordSelection(kind).add(id); else recordSelection(kind).delete(id);
+            rerenderRecordList(kind);
+        }
+        function dayAllSelected(kind, date) {
+            const day = recordList(kind).filter(r => (r.date || '-') === date);
+            return day.length > 0 && day.every(r => recordSelection(kind).has(r.id));
+        }
+        // Tilda/destilda todos los registros de ese día (aunque no se vean por "Mostrar más")
+        function selectDayRecords(kind, date, on) {
+            recordList(kind).filter(r => (r.date || '-') === date).forEach(r => on ? recordSelection(kind).add(r.id) : recordSelection(kind).delete(r.id));
+            rerenderRecordList(kind);
+        }
+        // Tilda/destilda los que se ven en la lista
+        function selectAllRecords(kind, on) {
+            const expanded = kind === 'loss' ? window.lossesExpanded : window.foundStockExpanded;
+            const sorted = [...recordList(kind)].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+            (expanded ? sorted : sorted.slice(0, 10)).forEach(r => on ? recordSelection(kind).add(r.id) : recordSelection(kind).delete(r.id));
+            rerenderRecordList(kind);
+        }
+        function renderRecordBulkBar(kind) {
+            const bar = document.getElementById(kind === 'loss' ? 'losses-bulk-bar' : 'found-stock-bulk-bar');
+            if (!bar) return;
+            const sel = recordSelection(kind);
+            // Sacar de la selección lo que ya no existe
+            const existing = new Set(recordList(kind).map(r => r.id));
+            [...sel].forEach(id => { if (!existing.has(id)) sel.delete(id); });
+            if (!sel.size) {
+                bar.innerHTML = '<p class="text-xs text-gray-500"><i class="fas fa-circle-info"></i> Para borrar varios: tildá la casilla de cada renglón (la del día tilda el día entero; la de arriba, todos los que se ven) y apretá "Eliminar seleccionados".</p>';
+                return;
+            }
+            const total = recordList(kind).filter(r => sel.has(r.id)).reduce((sum, r) => sum + (r.cost || 0), 0);
+            bar.innerHTML = '<div class="flex flex-wrap items-center gap-2 p-2 rounded-xl bg-red-50 border border-red-200">'
+                + '<span class="text-sm font-bold text-red-700">' + sel.size + ' seleccionado' + (sel.size === 1 ? '' : 's') + ' · $' + formatMoney(total) + '</span>'
+                + '<button onclick="deleteSelectedRecords(&quot;' + kind + '&quot;)" class="bg-red-600 hover:bg-red-700 text-white px-3 py-1.5 rounded-lg text-sm font-bold"><i class="fas fa-trash"></i> Eliminar seleccionados</button>'
+                + '<button onclick="clearRecordSelection(&quot;' + kind + '&quot;)" class="bg-white hover:bg-gray-100 border text-gray-700 px-3 py-1.5 rounded-lg text-sm font-bold">Quitar selección</button>'
+                + '</div>';
+        }
+        function clearRecordSelection(kind) { recordSelection(kind).clear(); rerenderRecordList(kind); }
+        async function deleteSelectedRecords(kind) {
+            const ids = [...recordSelection(kind)];
+            if (!ids.length) return;
+            const isLoss = kind === 'loss';
+            const n = ids.length, pl = n === 1 ? '' : 's';
+            const msg = isLoss
+                ? '¿Eliminar ' + n + ' merma' + pl + '? El stock se devuelve a cada producto.'
+                : '¿Eliminar ' + n + ' registro' + pl + ' de stock gratis? Ese stock se descuenta de cada producto.';
+            if (!(await showConfirmModal(msg))) return;
+            // Se busca cada uno por id después del await (la lista pudo cambiar por la nube)
+            let done = 0;
+            ids.forEach(id => { if (isLoss ? removeLossRecord(id) : removeFoundStockRecord(id)) done++; });
+            recordSelection(kind).clear();
             saveToLocalStorage();
             renderAll();
-            showNotification('Merma eliminada y stock devuelto', 'success');
+            rerenderRecordList(kind);
+            const dpl = done === 1 ? '' : 's';
+            showNotification(isLoss
+                ? done + ' merma' + dpl + ' eliminada' + dpl + ' y stock devuelto'
+                : done + ' registro' + dpl + ' de stock gratis eliminado' + dpl + ' y stock descontado', 'success');
         }
+        window.toggleRecordSelect = toggleRecordSelect;
+        window.selectDayRecords = selectDayRecords;
+        window.selectAllRecords = selectAllRecords;
+        window.deleteSelectedRecords = deleteSelectedRecords;
+        window.clearRecordSelection = clearRecordSelection;
         
         function toggleLossesExpanded() {
             window.lossesExpanded = !window.lossesExpanded;
@@ -32445,8 +32649,11 @@ RESULTADOS:
             cleanupDeletedInvestments();
             cleanupCloseRecords();
 
+            // Dashboard y Finanzas son pesados (~1,3 s y ~0,4 s con 9.500 ventas) y se dibujan
+            // al entrar a su sección (showSection): solo se redibujan acá si están abiertos.
+            // Antes se hacía en cada venta y trababa la pantalla de "Venta finalizada".
             try {
-                renderDashboard();
+                if (currentSection === 'dashboard') renderDashboard();
             } catch(e) { console.error('Error en renderDashboard:', e); }
             try { updateComprasBadge(); } catch (e) {}
             // Compras abierta: se redibuja para que el stock y lo sugerido sigan al día
@@ -32462,7 +32669,7 @@ RESULTADOS:
             } catch(e) { console.error('Error en renderCart:', e); }
             
             try {
-                renderCashflow();
+                if (currentSection === 'cashflow' || currentSection === 'analysis') renderCashflow();
             } catch(e) { console.error('Error en renderCashflow:', e); }
             
             try {
@@ -34943,7 +35150,7 @@ RESULTADOS:
             // del celular pueda mostrar los sugeridos sin descargar todo el historial de ventas.
             // La huella se calcula sin updatedAt, para no re-subirlo si los sugeridos no cambiaron.
             try {
-                const snapshotData = buildShoppingListSnapshot();
+                const snapshotData = getShoppingSnapshotData();
                 // myList = la Lista de compra armada en la sección Compras (la ve e imprime el celu)
                 let myList = [];
                 try { myList = buildComprasListSnapshot(); } catch (e) { console.warn('No se pudo armar la lista de compra para el celu:', e); }
@@ -34954,6 +35161,40 @@ RESULTADOS:
             }
 
             return { main, docs };
+        }
+
+        // La lista sugerida para el celu (generateShoppingList) tarda ~2,5 s con los datos
+        // reales y antes se armaba en CADA subida (o sea, después de cada venta): trababa la app.
+        // Ahora se usa la última armada y se rearma cada 10 min, cuando el carrito está vacío
+        // y la PC está libre. La primera vez se arma en el momento.
+        const SHOPPING_SNAPSHOT_MAX_AGE = 10 * 60 * 1000;
+        let shoppingSnapshotCache = null; // { at, data }
+        let shoppingSnapshotRefreshQueued = false;
+        function getShoppingSnapshotData() {
+            if (!shoppingSnapshotCache) {
+                shoppingSnapshotCache = { at: Date.now(), data: buildShoppingListSnapshot() };
+            } else if (Date.now() - shoppingSnapshotCache.at > SHOPPING_SNAPSHOT_MAX_AGE) {
+                queueShoppingSnapshotRefresh();
+            }
+            return shoppingSnapshotCache.data;
+        }
+        function queueShoppingSnapshotRefresh() {
+            if (shoppingSnapshotRefreshQueued) return;
+            shoppingSnapshotRefreshQueued = true;
+            const run = () => {
+                // Con algo en el carrito o cobrando, esperar: no trabar a quien está vendiendo
+                if ((appState.cart && appState.cart.length) || (typeof saleInProgress !== 'undefined' && saleInProgress)) {
+                    setTimeout(run, 30000);
+                    return;
+                }
+                shoppingSnapshotRefreshQueued = false;
+                try {
+                    shoppingSnapshotCache = { at: Date.now(), data: buildShoppingListSnapshot() };
+                    syncToFirebase(); // sube solo ese doc si cambió (va por huella)
+                } catch (e) { console.warn('No se pudo rearmar la lista para el celu:', e); }
+            };
+            if (window.requestIdleCallback) requestIdleCallback(run, { timeout: 60000 });
+            else setTimeout(run, 5000);
         }
 
         // ¿Dos objetos docHashes describen exactamente los mismos documentos?

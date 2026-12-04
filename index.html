@@ -13036,6 +13036,12 @@
         // Comanda simple: en GRANDE lo que hay que preparar (número, productos con su
         // cantidad, total, notas); en chico el horario, el cliente y la hora de emisión.
         // size:'large' = esa línea en doble alto y ancho (impresora térmica).
+        // Comanda: los productos por peso (jamón, salame, queso...) llevan los gramos a cortar
+        function comandaGramsText(item) {
+            if (item.weightGrams == null) return '';
+            return Math.round(item.weightGrams).toLocaleString('es-AR') + ' g';
+        }
+
         function buildComandaLines(pedido) {
             const lines = [];
             if (pedido.comandaNumber) {
@@ -13052,7 +13058,11 @@
 
             foldToppingItems(pedido.items).forEach(item => {
                 const d = printItemDetail(item);
-                if (d.byAmount) {
+                const grams = comandaGramsText(item);
+                if (grams) {
+                    lines.push({ text: grams + ' ' + (item.name || 'Producto'), align: 'left', bold: true, size: 'large' });
+                    lines.push({ text: '$' + formatMoney(d.subtotal), align: 'left', size: 'large' });
+                } else if (d.byAmount) {
                     lines.push({ text: item.name || 'Producto', align: 'left', bold: true, size: 'large' });
                     lines.push({ text: '$' + formatMoney(d.subtotal), align: 'left', size: 'large' });
                 } else {
@@ -13099,8 +13109,9 @@
             const emitidoHtml = 'Emitido: ' + now.toLocaleDateString('es-AR') + ' ' + now.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' });
             const itemsHtml = foldToppingItems(pedido.items).map(item => {
                 const d = printItemDetail(item);
+                const grams = comandaGramsText(item);
                 return d.byAmount
-                    ? `<div style="font-size:24px; font-weight:bold; margin-top:8px;">${escapeHtml(item.name || 'Producto')}</div><div style="font-size:24px;">$${formatMoney(d.subtotal)}</div>`
+                    ? `<div style="font-size:24px; font-weight:bold; margin-top:8px;">${grams ? grams + ' ' : ''}${escapeHtml(item.name || 'Producto')}</div><div style="font-size:24px;">$${formatMoney(d.subtotal)}</div>`
                     : `<div style="font-size:24px; font-weight:bold; margin-top:8px;">${d.qty} x ${escapeHtml(item.name || 'Producto')}</div>`;
             }).join('');
             const totalHtml = (pedido.items && pedido.items.length > 0)
@@ -17350,7 +17361,11 @@
                 renderScanInvoiceItems();
             } catch (e) {
                 console.error(e);
-                statusEl.textContent = '⚠️ ' + (e.message || 'Error leyendo la factura');
+                const msg = (e && e.message) || '';
+                // 'Failed to fetch' = el servidor cortó el pedido (tardó demasiado) o no hay internet
+                statusEl.textContent = /failed to fetch|networkerror|load failed/i.test(msg)
+                    ? '⚠️ No llegó la respuesta del servidor (sin internet o la factura tardó demasiado). Probá de nuevo; si vuelve a pasar, escaneá de a una página.'
+                    : '⚠️ ' + (msg || 'Error leyendo la factura');
             }
         }
         window.handleMainInvoiceFileSelected = handleMainInvoiceFileSelected;

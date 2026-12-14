@@ -922,6 +922,18 @@
                     <label class="block text-sm font-medium text-gray-700 mb-2">Monto</label>
                     <input type="number" id="adjust-amount" class="w-full border-2 border-purple-200 rounded-xl px-4 py-3 text-xl font-bold text-center" placeholder="0" min="0" step="any">
                 </div>
+                <div id="deposit-type-section">
+                    <label class="block text-sm font-medium text-gray-700 mb-2">Tipo de ingreso</label>
+                    <div class="flex gap-2">
+                        <button type="button" onclick="setDepositType('capital')" id="btn-dtype-capital" class="flex-1 py-2 rounded-lg border-2 border-green-500 bg-green-50 text-green-700 font-bold text-xs">
+                            <i class="fas fa-piggy-bank"></i> Aporte de capital
+                        </button>
+                        <button type="button" onclick="setDepositType('owner-return')" id="btn-dtype-owner-return" class="flex-1 py-2 rounded-lg border-2 border-gray-200 text-gray-600 text-xs">
+                            <i class="fas fa-undo"></i> Devuelvo lo que saqué (dueño)
+                        </button>
+                    </div>
+                    <p id="deposit-return-hint" class="hidden text-[11px] text-gray-500 mt-1">Se descuenta de tus retiros: si sacaste $15.000 y devolvés $13.000, cuenta como que retiraste $2.000. No suma como capital.</p>
+                </div>
                 <div id="withdrawal-type-section" class="hidden">
                     <label class="block text-sm font-medium text-gray-700 mb-2">Tipo de retiro</label>
                     <div class="flex gap-2 flex-wrap">
@@ -6776,7 +6788,7 @@
             }
         }
         
-        function addWeightToCart() {
+        async function addWeightToCart() {
             if (!currentWeightProduct) return;
             const productName = currentWeightProduct.name; // closeWeightSaleModal() lo pone en null
 
@@ -6794,12 +6806,16 @@
                 return;
             }
 
-            // En Vender es una venta real: bloquea si no alcanza el stock. En un Pedido
-            // todavía no se descuenta nada (recién se descuenta al pasarlo a Vender), así
-            // que se deja cargar igual que cualquier otro producto del pedido.
-            if (currentWeightDestination === 'cart' && quantity > stockUnits) {
-                showNotification('No hay stock suficiente', 'error');
-                return;
+            // En Vender, si no alcanza el stock, pregunta si vender igual con Stock Gratis
+            // (como los demás productos: se carga recién al cobrar). En un Pedido todavía no
+            // se descuenta nada, así que se deja cargar igual.
+            if (currentWeightDestination === 'cart') {
+                const product = currentWeightProduct;
+                const inCart = (appState.cart || []).filter(i => i.productId === product.id).reduce((sum, i) => sum + (parseFloat(i.quantity) || 0), 0);
+                if (inCart + quantity > stockUnits + 1e-9) {
+                    if (!(await ensureStockForSale(product, inCart + quantity))) return;
+                    if (!currentWeightProduct) currentWeightProduct = product;
+                }
             }
 
             // Se suma a una línea existente solo si tiene el mismo precio y el mismo tipo (por caramelos o no)
@@ -23001,9 +23017,10 @@
             const todayCashExpenses = appState.expenses
                 .filter(e => e.date === today && e.source === 'cash')
                 .map(e => ({
-                    type: 'expense',
+                    // Monto negativo = el dueño devolvió plata que había sacado: entra
+                    type: e.amount < 0 ? 'income' : 'expense',
                     concept: e.concept,
-                    amount: e.amount,
+                    amount: Math.abs(e.amount),
                     time: new Date(e.timestamp).toLocaleTimeString('es-ES')
                 }));
             
@@ -23816,7 +23833,7 @@
                         <p class="font-medium text-gray-800 break-words">${escapeHtml(e.concept || 'Retiro')}</p>
                         <p class="text-xs text-gray-500">${escapeHtml(e.date || '')} · ${srcLabel(e)}</p>
                     </div>
-                    <span class="font-bold text-indigo-800 shrink-0">$${formatMoney(e.amount || 0)}</span>
+                    <span class="font-bold ${(e.amount || 0) < 0 ? 'text-green-700' : 'text-indigo-800'} shrink-0">${(e.amount || 0) < 0 ? '↩️ −$' + formatMoney(-e.amount) : '$' + formatMoney(e.amount || 0)}</span>
                     ${goods
                         ? '<span class="text-[11px] text-gray-400 shrink-0 w-20 text-right">Desde Consumo del dueño</span>'
                         : `<button type="button" onclick="deleteOwnerWithdrawal('${escapeHtml(e.id)}')" class="shrink-0 text-red-600 hover:bg-red-50 px-2 py-1 rounded-lg" title="Eliminar (devuelve la plata)"><i class="fas fa-trash"></i></button>`}
@@ -23827,7 +23844,7 @@
                     <h3 class="text-xl font-bold text-indigo-700">🧑 Retiros del dueño</h3>
                     <button type="button" onclick="closeOwnerWithdrawalsModal()" class="text-gray-400 hover:text-gray-600"><i class="fas fa-times text-xl"></i></button>
                 </div>
-                <p class="text-xs text-gray-500 mb-3">${list.length} retiro${list.length === 1 ? '' : 's'} · Total $${formatMoney(total)}. Al eliminar uno, la plata vuelve a Caja o Cuenta.</p>
+                <p class="text-xs text-gray-500 mb-3">${list.length} movimiento${list.length === 1 ? '' : 's'} · Total neto $${formatMoney(total)}. Las devoluciones (↩️, desde Agregar dinero → "Devuelvo lo que saqué") se restan. Al eliminar un retiro, la plata vuelve a Caja o Cuenta; al eliminar una devolución, sale.</p>
                 <div class="space-y-1.5">${rows || '<p class="text-sm text-gray-400 text-center py-4">No hay retiros del dueño</p>'}</div>
                 <button type="button" onclick="closeOwnerWithdrawalsModal()" class="w-full mt-4 bg-gray-200 text-gray-700 py-3 rounded-xl font-bold">Cerrar</button>
             </div>`;
@@ -24408,6 +24425,24 @@
         let adjustTarget = 'cash';
         let adjustType = 'add';
         let withdrawalType = 'owner';
+        // Al Agregar: 'capital' (aporte, ADJ-MANUAL-) o 'owner-return' (devuelve plata que el
+        // dueño había retirado: va como retiro del dueño en negativo, así baja "Retiró el dueño"
+        // y no suma como aporte en Capital).
+        let depositType = 'capital';
+
+        function setDepositType(type) {
+            depositType = type;
+            const on = { capital: 'border-green-500 bg-green-50 text-green-700', 'owner-return': 'border-purple-500 bg-purple-50 text-purple-700' };
+            ['capital', 'owner-return'].forEach(t => {
+                const btn = document.getElementById('btn-dtype-' + t);
+                if (btn) btn.className = t === type
+                    ? 'flex-1 py-2 rounded-lg border-2 ' + on[t] + ' font-bold text-xs'
+                    : 'flex-1 py-2 rounded-lg border-2 border-gray-200 text-gray-600 text-xs';
+            });
+            const hint = document.getElementById('deposit-return-hint');
+            if (hint) hint.classList.toggle('hidden', type !== 'owner-return');
+        }
+        window.setDepositType = setDepositType;
 
         function openAdjustModal(target = 'cash', type = null) {
             adjustTarget = target;
@@ -24428,6 +24463,7 @@
             document.getElementById('adjust-concept').value = '';
             document.getElementById('withdrawal-type-section').classList.add('hidden');
             setWithdrawalType('owner');
+            setDepositType('capital');
         }
 
         function setWithdrawalType(type) {
@@ -24474,6 +24510,8 @@
                 ? 'flex-1 py-2 rounded-lg border-2 border-red-500 bg-red-50 text-red-700 font-bold text-sm'
                 : 'flex-1 py-2 rounded-lg border-2 border-gray-200 text-gray-600 text-sm';
             
+            const dtypeSection = document.getElementById('deposit-type-section');
+            if (dtypeSection) dtypeSection.classList.toggle('hidden', type !== 'add');
             const wtypeSection = document.getElementById('withdrawal-type-section');
             if (wtypeSection) {
                 if (type === 'remove') {
@@ -24495,7 +24533,7 @@
 
             if (!concept) {
                 if (adjustType === 'add') {
-                    concept = `Ingreso a ${adjustTarget === 'cash' ? 'caja' : 'cuenta'}`;
+                    concept = depositType === 'owner-return' ? 'Devolución del dueño' : `Ingreso a ${adjustTarget === 'cash' ? 'caja' : 'cuenta'}`;
                 } else {
                     const wtypeLabels = { owner: 'Retiro de dueño (ganancias)', salary: 'Pago de sueldos (empleados)', other: 'Otro gasto', loan: 'Devolución de préstamo / capital' };
                     concept = wtypeLabels[withdrawalType] || 'Retiro de caja';
@@ -24505,6 +24543,29 @@
             if (adjustType === 'add') {
                 if (adjustTarget === 'reserve') {
                     showNotification('Para sumar plata a la reserva usá "Mover a reserva" en Finanzas', 'error');
+                    return;
+                }
+                if (depositType === 'owner-return') {
+                    // Devuelve plata que había sacado: retiro del dueño en negativo (baja sus
+                    // retiros y el gasto; entra a Caja/Cuenta y el arqueo del día la cuenta).
+                    if (adjustTarget === 'cash') appState.cash += amount; else appState.bank += amount;
+                    appState.expenses.push({
+                        id: 'WITHDRAW-RET-' + Date.now(),
+                        date: formatDateISO(appState.activeDate),
+                        concept: /due[ñn]o/i.test(concept) ? concept : 'Devolución del dueño: ' + concept,
+                        amount: -amount,
+                        source: adjustTarget,
+                        type: 'withdrawal',
+                        withdrawalType: 'owner',
+                        isOwnerDraw: true,
+                        ownerReturn: true,
+                        user: appState.currentUser ? appState.currentUser.name : null,
+                        timestamp: Date.now()
+                    });
+                    showNotification(`$${formatMoney(amount)} devueltos a ${adjustTarget === 'cash' ? 'Caja' : 'Cuenta'}: se descuentan de tus retiros`, 'success');
+                    saveToLocalStorage();
+                    renderAll();
+                    closeAdjustModal();
                     return;
                 }
                 if (adjustTarget === 'cash') {
@@ -26604,6 +26665,18 @@
                 // solo si la venta se hace (ver coverApprovedShortfallsForSale).
                 approvedStockShortfalls.add(product.id);
                 for (const s of shortages) approvedStockShortfalls.add(s.product.id);
+                return true;
+            }
+
+            // Productos por peso: en gramos (no "0,01 unidades")
+            if (product.saleByWeight && product.weightPerUnit > 0) {
+                const g = u => fmtNumber(Math.max(0, u) * product.weightPerUnit, 1) + 'g';
+                const okW = await showConfirmModal(
+                    `⚠️ "${product.name}" no tiene stock suficiente cargado (hay ${g(availableStock)}, necesitás ${g(neededQty)}).\n\n` +
+                    `¿Vender igual? Se van a agregar ${g(shortfall)} como Stock Gratis al cobrar, y va a quedar un recordatorio en Reponer para confirmarlo contra la compra real después.`
+                );
+                if (!okW) return false;
+                approvedStockShortfalls.add(product.id);
                 return true;
             }
 

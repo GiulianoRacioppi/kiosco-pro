@@ -2451,6 +2451,7 @@
                         <p class="text-xs text-green-600 font-bold uppercase">Ganancia</p>
                         <p class="text-xl font-bold text-green-800" id="calendar-month-profit">$0</p>
                         <p class="text-[10px] text-green-600 mt-1" id="calendar-month-profit-extra"></p>
+                        <button type="button" onclick="openOwnerWithdrawalsForPeriod()" id="calendar-month-owner-withdraw" class="hidden mt-1 text-[11px] font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-lg px-2 py-0.5" title="Ver lo que retiraste en este período"></button>
                     </div>
                     <div class="bg-red-50 rounded-xl p-3 text-center">
                         <p class="text-xs text-red-600 font-bold uppercase">Gastos</p>
@@ -2799,7 +2800,7 @@
                     <p class="text-indigo-600 text-xs font-bold uppercase">🧑 Retiro del Dueño</p>
                     <p class="text-2xl font-bold text-indigo-800" id="metric-owner-withdraw">$0</p>
                     <p class="text-xs text-indigo-500 mt-1">Lo que sacaste del negocio para vos (sueldo/ganancias) — se registra desde "Retirar Dinero → Dueño/Ganancias". No es un gasto operativo, es un reparto de lo ya ganado.</p>
-                    <button type="button" onclick="openOwnerWithdrawalsModal()" class="mt-2 text-xs font-bold bg-indigo-100 hover:bg-indigo-200 text-indigo-700 px-3 py-1.5 rounded-lg">📋 Ver / eliminar retiros</button>
+                    <button type="button" onclick="openOwnerWithdrawalsModal(null)" class="mt-2 text-xs font-bold bg-indigo-100 hover:bg-indigo-200 text-indigo-700 px-3 py-1.5 rounded-lg">📋 Ver / eliminar retiros</button>
                 </div>
                 <div class="bg-teal-50 rounded-xl p-4 border border-teal-200">
                     <p class="text-teal-600 text-xs font-bold uppercase">🌱 Ganancia Retenida en el Negocio</p>
@@ -11488,7 +11489,7 @@
                     profit: m.profit, plannedWithdrawal: m.plannedWithdrawal, alreadyInvested: d.merchandise.amount + d.equipment.amount
                 });
                 topHtml = '<div class="grid grid-cols-1 sm:grid-cols-3 gap-3">' +
-                    top('Ganancia del mes', money(m.profit - flows.withdrawals), 'Después de tus retiros. Antes de retirar: ' + money(m.profit) + ' · capital ' + money(m.capitalStart) + ' → ' + money(m.capitalEnd) + (flows.contributions !== 0 ? ' · aportes ' + (flows.contributions < 0 ? '−' : '') + money(Math.abs(flows.contributions)) : '')) +
+                    top('Ganancia del mes', money(m.profit - flows.withdrawals), 'Después de tus retiros: retiraste ' + money(flows.withdrawals) + '. Antes de retirar: ' + money(m.profit) + ' · capital ' + money(m.capitalStart) + ' → ' + money(m.capitalEnd) + (flows.contributions !== 0 ? ' · aportes ' + (flows.contributions < 0 ? '−' : '') + money(Math.abs(flows.contributions)) : '')) +
                     top('Retiro posible', money(m.possibleWithdrawal), 'Planificado ' + money(m.plannedWithdrawal) + ' · ya retiraste ' + money(flows.withdrawals)) +
                     top('Disponible para invertir', isCurrent ? money(inv.available) : '—', isCurrent ? 'Por caja ' + money(inv.byCash) + ' · por ganancia ' + money(inv.byProfit) : '') + '</div>';
 
@@ -19726,6 +19727,15 @@
 
             if (monthBalanceEl) monthBalanceEl.textContent = '$' + formatMoney(netBalance);
 
+            // Lo que retiró el dueño en el período (plata y mercadería, menos lo devuelto), por el día que salió
+            const ownerWithdrawEl = document.getElementById('calendar-month-owner-withdraw');
+            if (ownerWithdrawEl) {
+                const ownerWithdrawn = Math.round((appState.expenses || []).filter(e => isOwnerWithdrawal(e) && String(e.date || '').slice(0, 10) >= period.from && String(e.date || '').slice(0, 10) <= period.to)
+                    .reduce((sum, e) => sum + (parseFloat(e.amount) || 0), 0) * 100) / 100;
+                ownerWithdrawEl.classList.toggle('hidden', ownerWithdrawn === 0);
+                ownerWithdrawEl.textContent = '🧑 Retiraste $' + formatMoney(ownerWithdrawn) + (displayedProfit > 0 ? ' (' + Math.round(ownerWithdrawn / displayedProfit * 100) + '% de la ganancia)' : '');
+            }
+
             if (monthInvestmentsEl) monthInvestmentsEl.textContent = '$' + formatMoney(monthInvestmentsTotal);
 
             const ownerEl = document.getElementById('fin-owner-consumption');
@@ -22044,8 +22054,28 @@
             return (appState.payrollPayments || []).filter(p => p && p.kind === 'advance' && p.employeeId === empId && p.periodKey === periodKey && p.status !== 'deleted');
         }
 
+        // Adelantos que pasaron lo que ganó: lo que sobra se descuenta de las quincenas siguientes.
+        // Recorre desde la quincena del primer adelanto hasta la anterior a q.
+        // deuda = max(0, deuda + adelantos + pagado + fiado descontado − total ganado)
+        function getEmployeeAdvanceCarry(emp, q, nowMs, salaryOverride) {
+            const keys = (appState.payrollPayments || []).filter(p => p && p.kind === 'advance' && p.employeeId === emp.id && p.status !== 'deleted' && p.periodKey).map(p => p.periodKey);
+            if (!keys.length) return 0;
+            const keyStart = (k) => { const [y, m, h] = k.split('-'); return y + '-' + m + '-' + (h === '1' ? '01' : '16'); };
+            const first = keys.map(keyStart).sort()[0];
+            if (first >= q.start) return 0;
+            let debt = 0;
+            let cur = getQuincena(first);
+            for (let guard = 0; guard < 72 && cur.start < q.start; guard++) {
+                const c = computeEmployeeQuincena(emp, cur, nowMs, salaryOverride, true);
+                const paid = c.payment ? (parseFloat(c.payment.amount) || 0) + (parseFloat(c.payment.fiadoDiscount) || 0) : 0;
+                debt = Math.max(0, Math.round((debt + c.advancesAmount + paid - c.grossAmount) * 100) / 100);
+                cur = shiftQuincena(cur, 1);
+            }
+            return debt;
+        }
+
         // Cuánto hay que pagarle a un empleado por una quincena
-        function computeEmployeeQuincena(emp, q, nowMs, salaryOverride) {
+        function computeEmployeeQuincena(emp, q, nowMs, salaryOverride, skipCarry) {
             const rec = getEmployeeSalaryRec(emp.id);
             const days = [];
             for (let d = q.start; d <= q.end; d = empDateAdd(d, 1)) days.push(computeEmployeeDay(emp, d, nowMs));
@@ -22068,14 +22098,17 @@
             // Los adelantos ya salieron de Caja/Cuenta: lo que queda por pagar es el total menos lo adelantado
             const advances = getEmployeeAdvances(emp.id, q.key);
             const advancesAmount = Math.round(advances.reduce((s, a) => s + (parseFloat(a.amount) || 0), 0) * 100) / 100;
-            const amount = Math.max(0, Math.round((grossAmount - advancesAmount) * 100) / 100);
+            // Lo adelantado de más en quincenas anteriores también se descuenta acá
+            const carryIn = skipCarry ? 0 : getEmployeeAdvanceCarry(emp, q, nowMs, salaryOverride);
+            const amount = Math.max(0, Math.round((grossAmount - advancesAmount - carryIn) * 100) / 100);
+            const carryOut = Math.max(0, Math.round((carryIn + advancesAmount - grossAmount) * 100) / 100);
             // Ganado a hoy: lo mismo pero solo con los días hasta hoy (hoy cuenta completo), sin dar por cumplidos los futuros
             const todayStr = formatDateISO(new Date(nowMs));
             const earnedToDateMin = days.filter(x => x.date <= todayStr).reduce((s, x) => s + x.scheduledMin - x.deductedMin + x.approvedExtraMin, 0);
             const earnedToDateAmount = Math.max(0, Math.round(earnedToDateMin * perMin * 100) / 100);
             return {
                 q, rec, hourly, hourlyRate, source, configured: hourly || !!rec, salary, days, scheduledMin, deductedMin, approvedExtraMin, pendingExtraMin,
-                perHour: Math.round(perMin * 60 * 100) / 100, deductionAmount, extraAmount, grossAmount, advances, advancesAmount, amount, earnedToDateAmount,
+                perHour: Math.round(perMin * 60 * 100) / 100, deductionAmount, extraAmount, grossAmount, advances, advancesAmount, carryIn, carryOut, amount, earnedToDateAmount,
                 payDate: getQuincenaPayDate(q), payment: getPayrollPayment(emp.id, q.key),
                 missingOutDays: days.filter(d => d.missingOut).map(d => d.date)
             };
@@ -22119,7 +22152,7 @@
                     const c = computeEmployeeQuincena(emp, q, nowMs);
                     // Los adelantos ya figuran como gasto de sueldo de ese mes: no contarlos dos veces
                     // y si se pagó menos de lo ganado, lo que falta sigue siendo deuda
-                    if (c.configured) total += Math.max(0, c.earnedToDateAmount - c.advancesAmount - (c.payment ? (parseFloat(c.payment.amount) || 0) + (parseFloat(c.payment.fiadoDiscount) || 0) : 0));
+                    if (c.configured) total += Math.max(0, c.earnedToDateAmount - c.advancesAmount - c.carryIn - (c.payment ? (parseFloat(c.payment.amount) || 0) + (parseFloat(c.payment.fiadoDiscount) || 0) : 0));
                 });
             });
             return Math.round(total * 100) / 100;
@@ -22574,7 +22607,9 @@
             if (calc.payment) { showNotification('Esta quincena ya figura como pagada', 'warning'); return; }
             if (!calc.configured) { showNotification('Cargá primero el precio por hora o el sueldo', 'error'); return; }
             const source = calc.source === 'bank' ? 'bank' : 'cash';
-            const advNote = calc.advancesAmount > 0 ? ' — ya se le adelantaron $' + formatMoney(calc.advancesAmount) + ' de $' + formatMoney(calc.grossAmount) : '';
+            const advNote = (calc.advancesAmount > 0 ? ' — ya se le adelantaron $' + formatMoney(calc.advancesAmount) + ' de $' + formatMoney(calc.grossAmount) : '') +
+                (calc.carryIn > 0 ? ' — se descuentan $' + formatMoney(calc.carryIn) + ' adelantados de más en quincenas anteriores' : '') +
+                (calc.carryOut > 0 ? ' — sigue debiendo $' + formatMoney(calc.carryOut) + ', que se descuentan de la próxima' : '');
             // Fiados: se descuentan enteros, de los más viejos, mientras entren en lo que cobra
             let fiadosToDiscount = [];
             const pendingFiados = getEmployeePendingFiados(emp);
@@ -22605,7 +22640,7 @@
                 return { fiadoDiscount, fiadoSaleIds: fiadosToDiscount.map(s => s.id), offsetExpenseId };
             };
             // Todo adelantado o descontado: se cierra la quincena sin mover plata
-            if (amount === 0 && (calc.advancesAmount > 0 || fiadoDiscount > 0)) {
+            if (amount === 0 && (calc.advancesAmount > 0 || calc.carryIn > 0 || fiadoDiscount > 0)) {
                 appState.payrollPayments.push(touchEmp({ id: 'PAY-' + now, employeeId: empId, recId: calc.rec ? calc.rec.id : null, periodKey, amount: 0, date: today, source, expenseId: null, status: 'active', ...applyFiadoDiscount() }));
                 saveToLocalStorage();
                 renderEmployeePeriod();
@@ -22678,7 +22713,7 @@
             if (!(amount > 0)) { showNotification('Monto inválido', 'error'); return; }
             if (source === 'cash' && amount > (parseFloat(appState.cash) || 0)) { showNotification('No hay suficiente en Caja', 'error'); return; }
             if (source === 'bank' && amount > (parseFloat(appState.bank) || 0)) { showNotification('No hay suficiente en Cuenta', 'error'); return; }
-            if (calc.configured && amount > calc.amount && !(await showConfirmModal('El adelanto ($' + formatMoney(amount) + ') es más de lo que le queda por cobrar en la quincena ($' + formatMoney(calc.amount) + '). ¿Cargarlo igual?'))) return;
+            if (calc.configured && amount > calc.amount && !(await showConfirmModal('El adelanto ($' + formatMoney(amount) + ') es más de lo que le queda por cobrar en la quincena ($' + formatMoney(calc.amount) + ').\nLo que sobre ($' + formatMoney(Math.round((amount - calc.amount) * 100) / 100) + ') se le descuenta de las próximas quincenas. ¿Cargarlo igual?'))) return;
             const now = Date.now();
             const today = formatDateISO(new Date(now));
             const expenseId = 'WITHDRAW-' + now;
@@ -22825,8 +22860,10 @@
                     '<div class="bg-orange-50 rounded-xl p-3"><p class="text-xs text-orange-700">Adelantos</p><p class="font-bold text-orange-700">-$' + formatMoney(c.advancesAmount) + '</p>' +
                         c.advances.slice().sort((a, b) => (a.date || '').localeCompare(b.date || '')).map(a => '<p class="text-[10px] text-orange-700 flex items-center gap-1">' + fmtD(a.date) + ' $' + formatMoney(a.amount) +
                             (c.payment ? '' : '<button onclick="deleteSalaryAdvance(\'' + a.id + '\')" class="text-orange-400 hover:text-red-600" title="Borrar adelanto (la plata vuelve)">✕</button>') + '</p>').join('') +
-                        (c.payment ? '' : '<button onclick="registerSalaryAdvance(\'' + emp.id + '\', \'' + c.q.key + '\')" class="mt-1 text-[11px] font-bold text-orange-700 hover:text-orange-900">+ Adelanto</button>') + '</div>' +
-                    '<div class="bg-indigo-50 rounded-xl p-3"><p class="text-xs text-indigo-700">A pagar</p><p class="font-bold text-indigo-800 text-lg">$' + formatMoney(c.amount) + '</p><p class="text-[10px] text-indigo-700">el ' + fmtD(c.payDate) + ' (4.º día hábil)' + (c.advancesAmount > 0 ? '<br>de $' + formatMoney(c.grossAmount) + ' menos adelantos' : '') + '</p></div>' +
+                        (c.payment ? '' : '<button onclick="registerSalaryAdvance(\'' + emp.id + '\', \'' + c.q.key + '\')" class="mt-1 text-[11px] font-bold text-orange-700 hover:text-orange-900">+ Adelanto</button>') +
+                        (c.carryIn > 0 ? '<p class="text-[10px] text-orange-800 font-bold mt-1">+ $' + formatMoney(c.carryIn) + ' de quincenas anteriores</p>' : '') + '</div>' +
+                    '<div class="bg-indigo-50 rounded-xl p-3"><p class="text-xs text-indigo-700">A pagar</p><p class="font-bold text-indigo-800 text-lg">$' + formatMoney(c.amount) + '</p><p class="text-[10px] text-indigo-700">el ' + fmtD(c.payDate) + ' (4.º día hábil)' + (c.advancesAmount > 0 || c.carryIn > 0 ? '<br>de $' + formatMoney(c.grossAmount) + ' menos adelantos' : '') + '</p>' +
+                        (c.carryOut > 0 ? '<p class="text-[10px] text-red-700 font-bold mt-1">Debe $' + formatMoney(c.carryOut) + ': se descuenta de la próxima quincena</p>' : '') + '</div>' +
                     '<div class="rounded-xl p-3 flex items-center justify-center">' + (c.payment
                         ? '<div class="text-center"><p class="text-xs text-green-700 font-bold">✅ Pagado $' + formatMoney(c.payment.amount) + '<br>el ' + fmtD(c.payment.date) + (c.payment.fiadoDiscount ? '<br>+ $' + formatMoney(c.payment.fiadoDiscount) + ' de fiado' : '') + '</p>' +
                           '<button onclick="undoPayrollPayment(\'' + c.payment.id + '\')" class="mt-1 text-[11px] text-gray-400 hover:text-red-600 underline" title="Deshacer el pago (la plata vuelve)">Deshacer</button></div>'
@@ -23810,7 +23847,17 @@
         // Lista de retiros del dueño (Análisis → "Retiro del Dueño") con botón para borrar.
         // Borrar usa deleteExpense: devuelve la plata a Caja/Cuenta. Los retiros de
         // mercadería (OWNERGOODS-) se deshacen desde Consumo del dueño.
-        function openOwnerWithdrawalsModal() {
+        // Rango del modal: null = todos; {from,to,label} desde el Resumen de Finanzas
+        let ownerWithdrawalsRange = null;
+        function openOwnerWithdrawalsForPeriod() {
+            const p = getFinancePeriod();
+            openOwnerWithdrawalsModal({ from: p.from, to: p.to, label: p.label });
+        }
+        window.openOwnerWithdrawalsForPeriod = openOwnerWithdrawalsForPeriod;
+
+        function openOwnerWithdrawalsModal(range) {
+            if (range !== undefined) ownerWithdrawalsRange = range && range.from ? range : null;
+            const rg = ownerWithdrawalsRange;
             let modal = document.getElementById('owner-withdrawals-modal');
             if (!modal) {
                 modal = document.createElement('div');
@@ -23822,7 +23869,7 @@
                 if (confirmModal && confirmModal.parentNode) confirmModal.parentNode.insertBefore(modal, confirmModal);
                 else document.body.appendChild(modal);
             }
-            const list = (appState.expenses || []).filter(isOwnerWithdrawal)
+            const list = (appState.expenses || []).filter(e => isOwnerWithdrawal(e) && (!rg || (String(e.date || '').slice(0, 10) >= rg.from && String(e.date || '').slice(0, 10) <= rg.to)))
                 .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')) || (b.timestamp || 0) - (a.timestamp || 0));
             const total = list.reduce((s, e) => s + (e.amount || 0), 0);
             const srcLabel = e => e.source === 'cash' ? '💵 Caja' : e.source === 'bank' ? '🏦 Cuenta' : e.source === 'owner-goods' ? '📦 Mercadería' : '';
@@ -23841,7 +23888,7 @@
             }).join('');
             modal.innerHTML = `<div class="bg-white rounded-2xl p-6 max-w-lg w-full mx-4 max-h-[90vh] overflow-y-auto">
                 <div class="flex justify-between items-center mb-1">
-                    <h3 class="text-xl font-bold text-indigo-700">🧑 Retiros del dueño</h3>
+                    <h3 class="text-xl font-bold text-indigo-700">🧑 Retiros del dueño${rg ? ' <span class="text-sm font-normal text-gray-500">· ' + escapeHtml(rg.label || (rg.from + ' a ' + rg.to)) + '</span>' : ''}</h3>
                     <button type="button" onclick="closeOwnerWithdrawalsModal()" class="text-gray-400 hover:text-gray-600"><i class="fas fa-times text-xl"></i></button>
                 </div>
                 <p class="text-xs text-gray-500 mb-3">${list.length} movimiento${list.length === 1 ? '' : 's'} · Total neto $${formatMoney(total)}. Las devoluciones (↩️, desde Agregar dinero → "Devuelvo lo que saqué") se restan. Al eliminar un retiro, la plata vuelve a Caja o Cuenta; al eliminar una devolución, sale.</p>

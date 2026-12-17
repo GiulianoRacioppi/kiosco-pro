@@ -5551,9 +5551,9 @@
             // tocar Finanzas. Por eso un modal propio en vez de un diálogo nativo.
             // Empleados (sueldos y fichajes) usa la misma contraseña que Finanzas: tus
             // empleados venden desde tu misma sesión de administrador.
-            if ((sectionId === 'cashflow' || sectionId === 'employees' || sectionId === 'capital') && !financesUnlockedThisSession && (appState.financesPassword || '')) {
+            if ((sectionId === 'cashflow' || sectionId === 'employees' || sectionId === 'capital' || sectionId === 'fiados') && !financesUnlockedThisSession && (appState.financesPassword || '')) {
                 const target = sectionId;
-                openFinancesPasswordModal(() => showSection(target), target === 'employees' ? 'Empleados' : target === 'capital' ? 'Capital' : 'Finanzas');
+                openFinancesPasswordModal(() => showSection(target), target === 'employees' ? 'Empleados' : target === 'capital' ? 'Capital' : target === 'fiados' ? 'Fiados' : 'Finanzas');
                 return;
             }
             // Al volver a Vender (donde trabajan los empleados) se vuelve a bloquear todo
@@ -8881,7 +8881,23 @@
             return '-';
         }
 
-        function setPaymentMethod(method) {
+        // Vender en fiado pide la contraseña de Finanzas (dic 2026, a pedido de Giuliano).
+        // Vale para la venta en curso: se borra al elegir otro medio (y al terminar, que vuelve a Efectivo).
+        let fiadoPasswordOk = false;
+        function fiadoNeedsPassword() {
+            return appState.paymentMethod === 'fiado' && !fiadoPasswordOk && !!(appState.financesPassword || '');
+        }
+        // Para los botones de Fiado de las comandas
+        function requireFiadoPassword(onOk) {
+            requireFinancesPassword(onOk, 'Fiado');
+        }
+        window.requireFiadoPassword = requireFiadoPassword;
+        function setPaymentMethod(method, skipPassword) {
+            if (method === 'fiado' && !skipPassword && !fiadoPasswordOk && (appState.financesPassword || '')) {
+                requireFinancesPassword(() => { fiadoPasswordOk = true; setPaymentMethod('fiado'); }, 'Vender en fiado');
+                return;
+            }
+            if (method !== 'fiado') fiadoPasswordOk = false;
             appState.paymentMethod = method;
 
             document.getElementById('btn-cash').className = method === 'cash'
@@ -9549,6 +9565,35 @@
             return !!(rec && rec.openingAmount !== undefined && rec.openingAmount !== null);
         }
 
+        // Compras, gastos y movimientos de plata también piden la apertura de caja del día
+        // (dic 2026, a pedido de Giuliano): si no, la apertura quedaba con la plata ya movida
+        // y el cierre se desfasaba. Se envuelve la función: si falta la apertura, se abre el
+        // arqueo y, al guardarla, se repite la misma acción con los mismos datos.
+        let pendingActionAfterOpening = null;
+        const CASH_OPENING_GUARDED = ['confirmPurchase', 'executeAddStock', 'confirmScanItemAsStock', 'confirmScanItemAsExpense', 'saveExpense', 'loadComprasToStock', 'confirmPurchaseReviewItem', 'executeAdjustMoney'];
+        function requireCashOpeningFor(resume) {
+            if (cashOpeningDone()) return true;
+            pendingActionAfterOpening = resume;
+            showNotification('Primero registrá la apertura de caja del día', 'info', 4000);
+            const modal = document.getElementById('cash-count-modal');
+            if (modal && modal.parentNode) modal.parentNode.appendChild(modal); // encima de la ventana de la compra
+            openCashCountModal();
+            return false;
+        }
+        function guardCashOpeningFunctions() {
+            CASH_OPENING_GUARDED.forEach(name => {
+                const orig = window[name];
+                if (typeof orig !== 'function' || orig.__cashGuarded) return;
+                const wrapped = function (...args) {
+                    if (!requireCashOpeningFor(() => window[name](...args))) return;
+                    return orig.apply(this, args);
+                };
+                wrapped.__cashGuarded = true;
+                window[name] = wrapped;
+            });
+        }
+        window.addEventListener('load', guardCashOpeningFunctions);
+
         async function completeSale() {
             if (appState.cart.length === 0) return;
             if (saleInProgress) return; // doble click / doble Enter: ignorar el segundo
@@ -9573,6 +9618,13 @@
                 showNotification('Primero registrá la apertura de caja del día', 'info', 4000);
                 openCashCountModal();
                 saleInProgress = false;
+                return;
+            }
+
+            // Fiado sin la contraseña de Finanzas (ej: comanda que venía en fiado): pedirla
+            if (fiadoNeedsPassword()) {
+                saleInProgress = false;
+                requireFinancesPassword(() => { fiadoPasswordOk = true; completeSale(); }, 'Vender en fiado');
                 return;
             }
 
@@ -12799,6 +12851,7 @@
                 const savedFinalTotal = appState.cartFinalTotal;
                 const savedPromoInfo = appState.activePromoInfo;
                 const savedPaymentMethod = appState.paymentMethod;
+                const savedFiadoPasswordOk = fiadoPasswordOk;
                 const savedSpecialPriceCode = appState.activeSpecialPriceCode;
                 const savedTicket = appState.appliedTicket;
                 const cashInput = document.getElementById('cash-received');
@@ -12821,7 +12874,8 @@
                     const method = (isDebitOrTransfer(pedido.paymentMethod) || pedido.paymentMethod === 'qr' || pedido.paymentMethod === 'fiado')
                         ? pedido.paymentMethod
                         : (pedido.paymentMethod === 'mercadopago' ? 'qr' : 'cash');
-                    setPaymentMethod(method);
+                    if (method === 'fiado') fiadoPasswordOk = true; // ya se autorizó al anotar la comanda en fiado
+                    setPaymentMethod(method, true);
                     if (method === 'cash') {
                         if (cashInput) cashInput.value = pedido.paymentReceived || appState.cartFinalTotal || pedido.total || 0;
                         calculateChange();
@@ -12845,7 +12899,8 @@
                     appState.activeSpecialPriceCode = savedSpecialPriceCode;
                     appState.appliedTicket = savedTicket;
                     refreshAppliedTicketUI();
-                    setPaymentMethod(savedPaymentMethod || 'cash');
+                    setPaymentMethod(savedPaymentMethod || 'cash', true);
+                    fiadoPasswordOk = savedFiadoPasswordOk;
                     if (cashInput) cashInput.value = savedCashReceived != null ? savedCashReceived : '';
                     if (savedPaymentMethod === 'cash') calculateChange();
                     if (typeof renderCart === 'function') renderCart();
@@ -24978,6 +25033,7 @@
             document.getElementById('cash-count-modal').classList.remove('active');
             // Si el usuario cierra/cancela la apertura, no dejar una venta "colgada" para reanudar
             pendingSaleAfterOpening = false;
+            pendingActionAfterOpening = null;
             const openingCashInput = document.getElementById('cash-count-opening');
             const openingBankInput = document.getElementById('cash-count-opening-bank');
             openingCashInput.value = '';
@@ -25057,6 +25113,8 @@
             // ¿Había una venta esperando a que se abriera la caja? Capturarlo antes de cerrar el modal.
             const resumeSale = pendingSaleAfterOpening;
             pendingSaleAfterOpening = false;
+            const resumeAction = pendingActionAfterOpening;
+            pendingActionAfterOpening = null;
 
             saveToLocalStorage();
             renderAll();
@@ -25068,6 +25126,12 @@
             if (resumeSale) {
                 setTimeout(() => {
                     try { completeSale(); } catch (e) { console.error('reanudar venta tras apertura:', e); }
+                }, 300);
+            }
+            // Reanudar la compra/gasto que había quedado frenado por falta de apertura
+            if (resumeAction) {
+                setTimeout(() => {
+                    try { resumeAction(); } catch (e) { console.error('reanudar acción tras apertura:', e); }
                 }, 300);
             }
         }
@@ -38588,7 +38652,7 @@ RESULTADOS:
                             <button type="button" onclick="setPedidoInlinePaymentMethod('qr')" id="pedido-inline-btn-qr" class="py-2 rounded-lg border-2 text-xs font-bold flex items-center justify-center gap-1">
                                 <i class="fas fa-qrcode"></i> QR
                             </button>
-                            <button type="button" onclick="setPedidoInlinePaymentMethod('fiado')" id="pedido-inline-btn-fiado" class="py-2 rounded-lg border-2 text-xs font-bold flex items-center justify-center gap-1">
+                            <button type="button" onclick="requireFiadoPassword(() => setPedidoInlinePaymentMethod('fiado'))" id="pedido-inline-btn-fiado" class="py-2 rounded-lg border-2 text-xs font-bold flex items-center justify-center gap-1">
                                 <i class="fas fa-hand-holding-usd"></i> Fiado
                             </button>
                         </div>
@@ -38667,7 +38731,7 @@ RESULTADOS:
                 <button type="button" onclick="setPedidoCobroMethod('qr')" id="pedido-cobro-btn-qr" class="py-3 rounded-lg border-2 text-sm font-bold flex items-center justify-center gap-2 transition">
                     <i class="fas fa-qrcode"></i> QR
                 </button>
-                <button type="button" onclick="setPedidoCobroMethod('fiado')" id="pedido-cobro-btn-fiado" class="py-3 rounded-lg border-2 text-sm font-bold flex items-center justify-center gap-2 transition">
+                <button type="button" onclick="requireFiadoPassword(() => setPedidoCobroMethod('fiado'))" id="pedido-cobro-btn-fiado" class="py-3 rounded-lg border-2 text-sm font-bold flex items-center justify-center gap-2 transition">
                     <i class="fas fa-hand-holding-usd"></i> Fiado
                 </button>
             </div>

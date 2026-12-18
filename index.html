@@ -2346,6 +2346,9 @@
                     <label class="text-sm text-gray-700 flex items-center gap-2">Días objetivo
                         <input id="compras-target-days" type="number" min="1" step="1" class="w-16 border rounded-lg px-2 py-1 text-right" onchange="saveComprasTargetDays(this.value)">
                     </label>
+                    <label class="text-sm text-gray-700 flex items-center gap-2" title="Aunque venda poco, que haya al menos esta cantidad (solo productos que vendieron en los últimos 60 días; no los de peso). 0 = sin mínimo.">Mínimo en góndola
+                        <input id="compras-min-shelf" type="number" min="0" step="1" class="w-14 border rounded-lg px-2 py-1 text-right" onchange="saveComprasMinShelf(this.value)">
+                    </label>
                     <label class="text-sm text-gray-700 flex items-center gap-2">Proveedor
                         <select id="compras-sug-supplier" onchange="renderComprasSugerido()" class="border rounded-lg px-2 py-1 max-w-[12rem]"></select>
                     </label>
@@ -4927,6 +4930,7 @@
             timeClock: [],
             attendanceDays: [],
             payrollPayments: [],
+            employeeLoans: [],
             cashFlowSettings: {
                 projectionDays: 30,
                 estimatedDailyIncome: null,
@@ -11175,7 +11179,7 @@
         }
 
         function computeCapitalTotal(s) {
-            return (s.merchandise || 0) + (s.equipment || 0) + (s.cash || 0) + (s.fiados || 0) - (s.debts || 0);
+            return (s.merchandise || 0) + (s.equipment || 0) + (s.cash || 0) + (s.fiados || 0) + (s.loans || 0) - (s.debts || 0);
         }
 
         // Compara dos fotos del negocio (inicio y fin) con la plata que entró y salió de manos del dueño
@@ -11331,7 +11335,12 @@
             const supplierDebt = getPendingScheduledPayments().reduce((sum, sp) => sum + (parseFloat(sp.amount) || 0), 0);
             const salaryDebt = getUnpaidAccruedSalariesBetween(empDateAdd(today, -90), today);
             const equipmentOwed = assets.reduce((sum, a) => sum + getAssetOwed(a), 0);
+            // Préstamos a empleados: los del negocio son plata por cobrar; los del dueño no son del negocio
+            const openLoans = (appState.employeeLoans || []).filter(l => l && (l.status === 'active' || l.status === 'paused'));
+            const loans = Math.round(openLoans.filter(l => l.origin === 'business').reduce((sum, l) => sum + loanPrincipalBalance(l), 0) * 100) / 100;
+            const ownerLoans = Math.round(openLoans.filter(l => l.origin === 'owner').reduce((sum, l) => sum + loanBalance(l), 0) * 100) / 100;
             return {
+                loans, ownerLoans,
                 merchandise: getActiveInventory().reduce((sum, p) => sum + getProductBatchCostValue(p), 0),
                 equipment: assets.reduce((sum, a) => sum + (a.totalCost || 0), 0),
                 cash: (appState.cash || 0) + (appState.bank || 0) + (parseFloat(appState.reserve) || 0),
@@ -11396,14 +11405,19 @@
             const lateAdj = (appState.capitalAdjustments || []).filter(a => /^ADJ-(CLOSE|SURPLUS)-/.test(String(a.id || '')) && late(a) && !countedDates.has(a.date))
                 .concat(lateCounts.map(c => ({ amount: (c.balanceChange.cash || 0) + (c.balanceChange.bank || 0) })));
             const lateExp = (appState.expenses || []).filter(e => !isOwnerWithdrawal(e) && (e.source === 'cash' || e.source === 'bank') && late(e));
-            if (!lateW.length && !lateC.length && !lateAdj.length && !lateExp.length) return close;
+            // Préstamos del negocio dados o cobrados después: la plata pasa de Caja a "por cobrar" (o al revés)
+            const lateLoan = (appState.capitalAdjustments || []).filter(a => String(a.id || '').startsWith('ADJ-LOAN-') && late(a));
+            if (!lateW.length && !lateC.length && !lateAdj.length && !lateExp.length && !lateLoan.length) return close;
             const sum = list => list.reduce((s, x) => s + (x.amount || 0), 0);
             const goods = sum(lateW.filter(e => e.source === 'owner-goods'));
             const money = sum(lateW) - goods;
             const contrib = sum(lateC);
+            // Las devoluciones de préstamo del dueño descontadas del sueldo (target 'none') no entran a la caja: ya estaban
+            const contribCash = sum(lateC.filter(a => a.target === 'cash' || a.target === 'bank'));
             return {
                 ...close,
-                cash: (close.cash || 0) - money + contrib + sum(lateAdj) - sum(lateExp),
+                loans: (close.loans || 0) - sum(lateLoan),
+                cash: (close.cash || 0) - money + contribCash + sum(lateAdj) - sum(lateExp) + sum(lateLoan),
                 merchandise: (close.merchandise || 0) - goods,
                 withdrawals: (close.withdrawals || 0) + money + goods,
                 contributions: (close.contributions || 0) + contrib,
@@ -11518,7 +11532,8 @@
             const stockText = stock.daysDiff >= 0 ? 'Sobran ' + num(stock.daysDiff) + ' días de stock' : 'Faltan ' + num(-stock.daysDiff) + ' días de stock';
             const worth = card('Cuánto vale el negocio', isCurrent ? 'Con los números de ahora.' : 'Con los números del cierre.',
                 row('Mercadería al costo', money(end.merchandise)) + row('Equipos', money(end.equipment)) + row('Caja, Cuenta y Reserva', money(end.cash)) +
-                row('Fiados pendientes', money(end.fiados)) + row('Deudas', '−' + money(end.debts)) + row('Capital', money(computeCapitalTotal(end)), true) +
+                row('Fiados pendientes', money(end.fiados)) + ((end.loans || 0) > 0 ? row('Préstamos a empleados por cobrar', money(end.loans)) : '') + row('Deudas', '−' + money(end.debts)) + row('Capital', money(computeCapitalTotal(end)), true) +
+                ((end.ownerLoans || 0) > 0 ? '<p class="text-xs text-gray-500">Préstamos con tu plata: te deben ' + money(end.ownerLoans) + '. No son del negocio y no suman.</p>' : '') +
                 (end.doubtfulFiados > 0 ? '<p class="text-xs text-orange-600">Fiados dudosos, de más de 30 días: ' + money(end.doubtfulFiados) + '. No suman.</p>' : '') +
                 (end.debts > 0 && !end.manual ? '<p class="text-xs text-gray-500">Deudas: proveedores ' + money(end.supplierDebt) + ' · sueldos sin pagar ' + money(end.salaryDebt) + ' · saldo de equipos ' + money(end.equipmentOwed) + '</p>' : ''));
 
@@ -11638,7 +11653,13 @@
                     '<div class="grid grid-cols-2 sm:grid-cols-3 gap-2">' + stat('Capital', money(computeCapitalTotal(c))) + stat('Mercadería', money(c.merchandise)) + stat('Equipos', money(c.equipment)) + stat('Caja', money(c.cash)) + stat('Ganancia', profit === null ? '—' : money(profit - c.withdrawals)) + stat('Retiro', money(c.withdrawals)) + '</div></div>';
             }).join(''));
 
-            content.innerHTML = topHtml + startHtml + detailHtml + worth + renderCapitalCloseButton(month, label, close, isCurrent) + reviewHtml + history + '<div class="bg-white rounded-2xl shadow-lg p-4 md:p-6">' + settingsHtml + '</div>';
+            const contribRange = capitalMonthRange(month);
+            const contribList = (appState.capitalAdjustments || []).filter(a => String(a.id || '').startsWith('ADJ-MANUAL-') && a.date >= contribRange.from && a.date <= contribRange.to)
+                .sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+            const contribCard = contribList.length ? card('Aportes del dueño en ' + label, 'Plata tuya que entró al negocio, incluidas las devoluciones de préstamos hechos con tu plata.',
+                contribList.map(a => row(escapeHtml((a.date || '').split('-').reverse().join('/') + ' · ' + (a.concept || 'Aporte')), money(a.amount || 0))).join('') +
+                row('Total', money(contribList.reduce((sum, a) => sum + (a.amount || 0), 0)), true)) : '';
+            content.innerHTML = topHtml + startHtml + detailHtml + worth + contribCard + renderCapitalCloseButton(month, label, close, isCurrent) + reviewHtml + history + '<div class="bg-white rounded-2xl shadow-lg p-4 md:p-6">' + settingsHtml + '</div>';
         }
 
         function renderCapitalCloseButton(month, label, close, isCurrent) {
@@ -22122,7 +22143,7 @@
             let cur = getQuincena(first);
             for (let guard = 0; guard < 72 && cur.start < q.start; guard++) {
                 const c = computeEmployeeQuincena(emp, cur, nowMs, salaryOverride, true);
-                const paid = c.payment ? (parseFloat(c.payment.amount) || 0) + (parseFloat(c.payment.fiadoDiscount) || 0) : 0;
+                const paid = c.payment ? (parseFloat(c.payment.amount) || 0) + (parseFloat(c.payment.fiadoDiscount) || 0) + (parseFloat(c.payment.loanDeduction) || 0) : 0;
                 debt = Math.max(0, Math.round((debt + c.advancesAmount + paid - c.grossAmount) * 100) / 100);
                 cur = shiftQuincena(cur, 1);
             }
@@ -22207,7 +22228,7 @@
                     const c = computeEmployeeQuincena(emp, q, nowMs);
                     // Los adelantos ya figuran como gasto de sueldo de ese mes: no contarlos dos veces
                     // y si se pagó menos de lo ganado, lo que falta sigue siendo deuda
-                    if (c.configured) total += Math.max(0, c.earnedToDateAmount - c.advancesAmount - c.carryIn - (c.payment ? (parseFloat(c.payment.amount) || 0) + (parseFloat(c.payment.fiadoDiscount) || 0) : 0));
+                    if (c.configured) total += Math.max(0, c.earnedToDateAmount - c.advancesAmount - c.carryIn - (c.payment ? (parseFloat(c.payment.amount) || 0) + (parseFloat(c.payment.fiadoDiscount) || 0) + (parseFloat(c.payment.loanDeduction) || 0) : 0));
                 });
             });
             return Math.round(total * 100) / 100;
@@ -22219,6 +22240,7 @@
             const emp = rec.employeeId ? getActiveEmployees().find(e => e.id === rec.employeeId) : null;
             const nowMs = Date.now();
             let q = getQuincena(empDateAdd(startStr, -40)); // la quincena anterior todavía puede pagarse en el rango
+            const loanBal = emp ? new Map() : null; // saldos de préstamos que van bajando quincena a quincena
             for (let guard = 0; guard < 60; guard++) {
                 const pay = getQuincenaPayDate(q);
                 if (pay > endStr) break;
@@ -22226,7 +22248,10 @@
                 if (pay >= startStr && inLimits && !(emp ? getPayrollPayment(emp.id, q.key) : getPayrollPayment(rec.id, q.key))) {
                     const amount = emp ? computeEmployeeQuincena(emp, q, nowMs, parseFloat(rec.amount) || 0).amount : (parseFloat(rec.amount) || 0);
                     if (emp && !(amount > 0)) { q = shiftQuincena(q, 1); continue; } // sin horas en esa quincena: nada que pagar
-                    out.push({ date: pay, name: rec.name + ' (' + q.label + ')', amount, source: rec.source || 'cash', id: rec.id, category: rec.category || '', periodKey: q.key });
+                    // Préstamo: sale de la caja solo lo que se le paga en mano; lo que devuelve queda en caja
+                    let name = rec.name + ' (' + q.label + ')', hand = amount, loanRetained = 0;
+                    if (emp) { const lp = planLoanDeductions(emp.id, amount, loanBal); if (lp.total > 0) { loanRetained = lp.total; hand = Math.round((amount - lp.total) * 100) / 100; name += ' · devuelve $' + formatMoney(lp.total) + ' de préstamo (queda en caja)'; } }
+                    out.push({ date: pay, name, amount: hand, loanRetained, source: rec.source || 'cash', id: rec.id, category: rec.category || '', periodKey: q.key });
                 }
                 q = shiftQuincena(q, 1);
             }
@@ -22677,7 +22702,17 @@
             }
             const fiadoDiscount = Math.round(fiadosToDiscount.reduce((sum, s) => sum + s.total, 0) * 100) / 100;
             const discountNote = fiadoDiscount > 0 ? ' — con $' + formatMoney(fiadoDiscount) + ' de fiado descontado' : '';
-            const raw = await showPromptModal('Monto a pagarle a ' + emp.name + ' por la quincena ' + empPeriodQuincena.label + advNote + discountNote + ' (sale de ' + (source === 'bank' ? 'Cuenta' : 'Caja') + '):', String(Math.round((calc.amount - fiadoDiscount) * 100) / 100));
+            // Préstamos: se descuenta de lo que le queda después de adelantos y fiados
+            const loanBase = Math.max(0, Math.round((calc.amount - fiadoDiscount) * 100) / 100);
+            const loanPlan = planLoanDeductions(emp.id, loanBase);
+            const loanDed = loanPlan.total;
+            const hand = Math.round((loanBase - loanDed) * 100) / 100;
+            if (loanDed > 0) {
+                const lines = loanPlan.items.map(i => '• ' + (i.loan.note || 'Préstamo') + (i.loan.origin === 'owner' ? ' (plata tuya: entra como aporte tuyo)' : ' (del negocio)') + ': devuelve $' + formatMoney(i.amount) + ', le queda debiendo $' + formatMoney(i.balanceAfter)).join('\n');
+                if (!(await showConfirmModal('Préstamo de ' + emp.name + ':\n' + lines + '\n\nLe corresponden $' + formatMoney(loanBase) + ' − préstamo $' + formatMoney(loanDed) + '\n👉 Pagale en mano: $' + formatMoney(hand) + '\n\nEl sueldo cuenta completo como gasto. ¿Seguir?'))) return;
+            }
+            const loanNote = loanDed > 0 ? ' — se descuentan $' + formatMoney(loanDed) + ' del préstamo. PAGALE EN MANO $' + formatMoney(hand) : '';
+            const raw = await showPromptModal('Monto a pagarle a ' + emp.name + ' por la quincena ' + empPeriodQuincena.label + advNote + discountNote + loanNote + ' (sale de ' + (source === 'bank' ? 'Cuenta' : 'Caja') + '):', String(hand));
             if (raw === null || raw === undefined) return;
             const amount = Math.round((parseFloat(String(raw).replace(',', '.')) || 0) * 100) / 100;
             const now = Date.now();
@@ -22694,9 +22729,37 @@
                 });
                 return { fiadoDiscount, fiadoSaleIds: fiadosToDiscount.map(s => s.id), offsetExpenseId };
             };
+            // El préstamo se devuelve con el sueldo: no mueve plata (queda en caja), pero el sueldo es gasto completo
+            const payId = 'PAY-' + now;
+            const applyLoanDeduction = () => {
+                if (!(loanDed > 0)) return {};
+                const user = appState.currentUser ? appState.currentUser.name : null;
+                const loanOffsetExpenseId = 'WITHDRAW-LOANOFF-' + now;
+                appState.expenses.push({
+                    id: loanOffsetExpenseId, date: today, accrualDate: empPeriodQuincena.end, concept: 'Sueldo ' + emp.name + ': devolución de préstamo (' + empPeriodQuincena.label + ')', amount: loanDed, source: 'loan-offset',
+                    type: 'withdrawal', withdrawalType: 'salary', user, timestamp: now
+                });
+                if (!Array.isArray(appState.capitalAdjustments)) appState.capitalAdjustments = [];
+                const loanItems = loanPlan.items.map((it, i) => {
+                    const l = (appState.employeeLoans || []).find(x => x.id === it.loan.id); // volver a buscarlo: pudo cambiar durante los await
+                    if (!l) return null;
+                    const repId = 'LREP-' + now + '-' + i;
+                    let adjId = null;
+                    if (l.origin === 'owner') {
+                        // Aporte del dueño (target 'none': esa plata ya está en la caja, el arqueo no cambia)
+                        adjId = 'ADJ-MANUAL-LOAN-' + now + '-' + i;
+                        appState.capitalAdjustments.push({ id: adjId, date: today, amount: it.amount, target: 'none', concept: 'Devolución préstamo ' + emp.name + (l.note ? ' (' + l.note + ')' : ''), loanId: l.id, user, timestamp: now });
+                    }
+                    l.repayments = (l.repayments || []).concat({ id: repId, date: today, amount: it.amount, kind: 'payroll', periodKey, payId, adjId, timestamp: now });
+                    if (loanBalance(l) <= 0) { l.status = 'paid'; l.paidAt = now; }
+                    touchEmp(l);
+                    return { loanId: l.id, amount: it.amount, repId, adjId };
+                }).filter(Boolean);
+                return { loanDeduction: loanDed, loanItems, loanOffsetExpenseId };
+            };
             // Todo adelantado o descontado: se cierra la quincena sin mover plata
-            if (amount === 0 && (calc.advancesAmount > 0 || calc.carryIn > 0 || fiadoDiscount > 0)) {
-                appState.payrollPayments.push(touchEmp({ id: 'PAY-' + now, employeeId: empId, recId: calc.rec ? calc.rec.id : null, periodKey, amount: 0, date: today, source, expenseId: null, status: 'active', ...applyFiadoDiscount() }));
+            if (amount === 0 && (calc.advancesAmount > 0 || calc.carryIn > 0 || fiadoDiscount > 0 || loanDed > 0)) {
+                appState.payrollPayments.push(touchEmp({ id: payId, employeeId: empId, recId: calc.rec ? calc.rec.id : null, periodKey, amount: 0, date: today, source, expenseId: null, status: 'active', ...applyFiadoDiscount(), ...applyLoanDeduction() }));
                 saveToLocalStorage();
                 renderEmployeePeriod();
                 renderAll(); // Caja/Cuenta del costado y Finanzas
@@ -22712,11 +22775,11 @@
                 id: expenseId, date: today, accrualDate: empPeriodQuincena.end, concept: 'Sueldo ' + emp.name + ' (' + empPeriodQuincena.label + ')', amount, source,
                 type: 'withdrawal', withdrawalType: 'salary', user: appState.currentUser ? appState.currentUser.name : null, timestamp: now
             });
-            appState.payrollPayments.push(touchEmp({ id: 'PAY-' + now, employeeId: empId, recId: calc.rec ? calc.rec.id : null, periodKey, amount, date: today, source, expenseId, status: 'active', ...applyFiadoDiscount() }));
+            appState.payrollPayments.push(touchEmp({ id: payId, employeeId: empId, recId: calc.rec ? calc.rec.id : null, periodKey, amount, date: today, source, expenseId, status: 'active', ...applyFiadoDiscount(), ...applyLoanDeduction() }));
             saveToLocalStorage();
             renderEmployeePeriod();
             renderAll(); // Caja/Cuenta del costado y Finanzas
-            showNotification('💸 Pago de $' + formatMoney(amount) + ' a ' + emp.name + ' registrado (gasto "Pago de sueldos")', 'success');
+            showNotification('💸 Pago de $' + formatMoney(amount) + ' a ' + emp.name + ' registrado (gasto "Pago de sueldos")' + (loanDed > 0 ? ' · devolvió $' + formatMoney(loanDed) + ' del préstamo' : ''), 'success');
         }
 
         // Deshace el pago de una quincena: borra su gasto, devuelve la plata y la quincena vuelve a quedar pendiente
@@ -22724,7 +22787,7 @@
             const pay = (appState.payrollPayments || []).find(p => p && p.id === payId && p.kind !== 'advance' && p.status !== 'deleted');
             if (!pay) return;
             const where = pay.source === 'bank' ? 'Cuenta' : 'Caja';
-            if (!(await showConfirmModal('¿Deshacer el pago de $' + formatMoney(pay.amount) + ' del ' + pay.date + '?' + (pay.amount > 0 ? ' La plata vuelve a ' + where + '.' : '') + ' La quincena queda sin pagar.'))) return;
+            if (!(await showConfirmModal('¿Deshacer el pago de $' + formatMoney(pay.amount) + ' del ' + pay.date + '?' + (pay.amount > 0 ? ' La plata vuelve a ' + where + '.' : '') + ' La quincena queda sin pagar.' + ((parseFloat(pay.loanDeduction) || 0) > 0 ? ' También se deshace la devolución de $' + formatMoney(pay.loanDeduction) + ' del préstamo.' : '')))) return;
             const idx = pay.expenseId ? appState.expenses.findIndex(e => e.id === pay.expenseId) : -1;
             if (idx !== -1) {
                 const exp = appState.expenses[idx];
@@ -22732,6 +22795,16 @@
                 appState.expenses.splice(idx, 1);
             }
             if (pay.offsetExpenseId) appState.expenses = appState.expenses.filter(e => e.id !== pay.offsetExpenseId);
+            if (pay.loanOffsetExpenseId) appState.expenses = appState.expenses.filter(e => e.id !== pay.loanOffsetExpenseId);
+            (pay.loanItems || []).forEach(it => {
+                const l = (appState.employeeLoans || []).find(x => x.id === it.loanId);
+                if (l) {
+                    l.repayments = (l.repayments || []).filter(r => r.id !== it.repId);
+                    if (l.status === 'paid' && loanBalance(l) > 0) l.status = 'active';
+                    touchEmp(l);
+                }
+                if (it.adjId) appState.capitalAdjustments = (appState.capitalAdjustments || []).filter(a => a.id !== it.adjId);
+            });
             (pay.fiadoSaleIds || []).forEach(id => {
                 const s = appState.sales.find(x => x.id === id);
                 if (!s) return;
@@ -22751,6 +22824,462 @@
             if (typeof renderAll === 'function') renderAll();
             showNotification('Pago deshecho' + (idx !== -1 ? ': volvieron $' + formatMoney(pay.amount) + ' a ' + where : ''), 'success');
         }
+
+        // ---------- Préstamos a empleados ----------
+        // appState.employeeLoans: [{ id, employeeId, amount, date, note, origin: 'owner'|'business', source: 'cash'|'bank',
+        //   mode: 'fixed'|'leave'|'all', modeAmount, deadline, interestPct, initialRepaid,
+        //   repayments: [{ id, date, amount, kind: 'payroll'|'extra', periodKey?, payId?, adjId?, dest? }],
+        //   status: 'active'|'paused'|'paid'|'closed'|'deleted', timestamp }]
+        // Se devuelven con el sueldo: al registrar el pago, el sueldo cuenta completo como gasto
+        // (lo descontado va como gasto aparte que no mueve plata, igual que el fiado descontado).
+        // Préstamo del dueño: lo descontado entra como aporte del dueño (ADJ-MANUAL-LOAN-, target 'none':
+        // no mueve el arqueo, esa plata nunca salió de la caja). Préstamo del negocio: solo baja el saldo;
+        // en Capital su saldo suma como "Préstamos por cobrar".
+        let loansModalEmpId = null;
+
+        function getEmployeeLoans(empId) {
+            return (appState.employeeLoans || []).filter(l => l && l.status !== 'deleted' && (!empId || l.employeeId === empId));
+        }
+        function loanTotal(l) {
+            return Math.round((parseFloat(l.amount) || 0) * (1 + (parseFloat(l.interestPct) || 0) / 100) * 100) / 100;
+        }
+        function loanRepaid(l) {
+            return Math.round(((parseFloat(l.initialRepaid) || 0) + (l.repayments || []).reduce((s, r) => s + (parseFloat(r.amount) || 0), 0)) * 100) / 100;
+        }
+        function loanBalance(l) {
+            return Math.max(0, Math.round((loanTotal(l) - loanRepaid(l)) * 100) / 100);
+        }
+        // Lo que falta cobrar sin el interés todavía no ganado (para Capital)
+        function loanPrincipalBalance(l) {
+            const t = loanTotal(l);
+            return t > 0 ? Math.round(loanBalance(l) * (parseFloat(l.amount) || 0) / t * 100) / 100 : 0;
+        }
+        function isLoanCollecting(l) {
+            return !!l && l.status === 'active' && loanBalance(l) > 0;
+        }
+        function loanModeText(l) {
+            const x = '$' + formatMoney(parseFloat(l.modeAmount) || 0);
+            return l.mode === 'fixed' ? 'Cuota fija de ' + x + ' por quincena' : l.mode === 'leave' ? 'Se le dejan ' + x + ' por quincena y el resto devuelve' : 'Todo el sueldo hasta cancelar';
+        }
+        // Cuánto devuelve de un préstamo con lo que queda para el empleado esa quincena
+        function loanDeductionFor(l, avail, bal) {
+            avail = Math.max(0, avail || 0);
+            const x = Math.max(0, parseFloat(l.modeAmount) || 0);
+            const d = l.mode === 'fixed' ? Math.min(x, avail) : l.mode === 'leave' ? (avail > x ? avail - x : 0) : avail;
+            return Math.max(0, Math.round(Math.min(d, bal) * 100) / 100);
+        }
+        // Descuentos de los préstamos activos (los más viejos primero). balMap: saldos supuestos (para proyectar varias quincenas)
+        function planLoanDeductions(empId, available, balMap) {
+            let avail = Math.max(0, Math.round((available || 0) * 100) / 100);
+            const items = [];
+            getEmployeeLoans(empId).filter(isLoanCollecting)
+                .sort((a, b) => (a.date || '').localeCompare(b.date || '') || (a.timestamp || 0) - (b.timestamp || 0))
+                .forEach(l => {
+                    const bal = balMap && balMap.has(l.id) ? balMap.get(l.id) : loanBalance(l);
+                    if (!(bal > 0)) return;
+                    const amount = loanDeductionFor(l, avail, bal);
+                    if (!(amount > 0)) return;
+                    const balanceAfter = Math.round((bal - amount) * 100) / 100;
+                    items.push({ loan: l, amount, balanceAfter });
+                    avail = Math.round((avail - amount) * 100) / 100;
+                    if (balMap) balMap.set(l.id, balanceAfter);
+                });
+            return { items, total: Math.round(items.reduce((s, i) => s + i.amount, 0) * 100) / 100 };
+        }
+        // Con ese ritmo, cuántas quincenas tarda y si llega a la fecha límite
+        function estimateLoanPlan(emp, { balance, mode, modeAmount, deadline }) {
+            const nowMs = Date.now();
+            let q = getQuincena(formatDateISO(new Date(nowMs)));
+            if (getPayrollPayment(emp.id, q.key)) q = shiftQuincena(q, 1);
+            const c = computeEmployeeQuincena(emp, q, nowMs);
+            const gross = c.configured ? c.grossAmount : 0;
+            const per = loanDeductionFor({ mode, modeAmount }, gross, Infinity);
+            const res = { gross, per, quincenas: 0, endDate: null, fits: null };
+            if (per > 0 && balance > 0) {
+                res.quincenas = Math.ceil(balance / per - 1e-9);
+                let e = q;
+                for (let i = 1; i < res.quincenas && i < 240; i++) e = shiftQuincena(e, 1);
+                res.endDate = getQuincenaPayDate(e);
+            }
+            if (deadline && balance > 0) {
+                let n = 0, e = q;
+                for (let g = 0; g < 240 && getQuincenaPayDate(e) <= deadline; g++) { n++; e = shiftQuincena(e, 1); }
+                res.availableQuincenas = n;
+                res.fits = !!res.endDate && res.endDate <= deadline;
+                if (!res.fits) {
+                    res.neededPer = n > 0 ? Math.ceil(balance / n) : null;
+                    res.neededLeave = res.neededPer !== null ? Math.max(0, Math.floor(gross - res.neededPer)) : null;
+                    res.impossible = res.neededPer === null || res.neededPer > gross;
+                }
+            }
+            return res;
+        }
+        function loanEstimateHtml(est, mode, deadline) {
+            const fmtD = (ds) => { const [y, m, d] = ds.split('-'); return d + '/' + m + '/' + y; };
+            if (!(est.gross > 0)) return '<p class="text-orange-700">No se puede estimar: falta el precio por hora o el horario del empleado.</p>';
+            let out = '<p>Con una quincena completa (~$' + formatMoney(est.gross) + '), devuelve <strong>$' + formatMoney(est.per) + '</strong> por quincena y le quedan <strong>$' + formatMoney(Math.max(0, est.gross - est.per)) + '</strong> en mano.</p>';
+            out += est.endDate
+                ? '<p>Termina de pagar en <strong>' + est.quincenas + ' quincena' + (est.quincenas === 1 ? '' : 's') + '</strong>, con el pago del <strong>' + fmtD(est.endDate) + '</strong>.</p>'
+                : '<p class="text-orange-700">Con esa forma no devuelve nada por quincena.</p>';
+            if (deadline && est.fits === true) out += '<p class="text-green-700 font-bold">✅ Llega antes del ' + fmtD(deadline) + '.</p>';
+            if (deadline && est.fits === false) {
+                if (est.impossible) out += '<p class="text-red-700 font-bold">⚠️ No llega al ' + fmtD(deadline) + (est.availableQuincenas ? ' ni con todo el sueldo (' + est.availableQuincenas + ' quincenas de pago hasta esa fecha)' : ': no hay ningún pago de sueldo antes') + '.</p>';
+                else out += '<p class="text-red-700 font-bold">⚠️ No llega al ' + fmtD(deadline) + '. Para llegar (' + est.availableQuincenas + ' quincenas): cuota de $' + formatMoney(est.neededPer) + ' por quincena, o dejarle $' + formatMoney(est.neededLeave) + '.</p>';
+            }
+            return out;
+        }
+
+        function openEmployeeLoans(empId) {
+            loansModalEmpId = empId;
+            let modal = document.getElementById('emp-loans-modal');
+            if (!modal) {
+                modal = document.createElement('div');
+                modal.id = 'emp-loans-modal';
+                modal.className = 'modal';
+                modal.addEventListener('click', e => { if (e.target === modal) closeEmployeeLoans(); });
+                const confirmModal = document.getElementById('app-confirm-modal');
+                if (confirmModal && confirmModal.parentNode) confirmModal.parentNode.insertBefore(modal, confirmModal);
+                else document.body.appendChild(modal);
+            }
+            renderEmployeeLoansModal(true);
+            modal.classList.add('active');
+        }
+        function closeEmployeeLoans() {
+            document.getElementById('emp-loans-modal')?.classList.remove('active');
+        }
+
+        function renderEmployeeLoansModal(resetForm) {
+            const modal = document.getElementById('emp-loans-modal');
+            if (!modal) return;
+            const emp = (appState.employees || []).find(e => e.id === loansModalEmpId);
+            if (!emp) { closeEmployeeLoans(); return; }
+            const today = formatDateISO(new Date());
+            const fmtD = (ds) => { if (!ds) return ''; const [y, m, d] = ds.split('-'); return d + '/' + m + '/' + y; };
+            const loans = getEmployeeLoans(emp.id).sort((a, b) => {
+                const rank = (l) => l.status === 'active' ? 0 : l.status === 'paused' ? 1 : 2;
+                return rank(a) - rank(b) || (b.date || '').localeCompare(a.date || '');
+            });
+            const statusBadge = (l) => {
+                if (l.status === 'paid') return '<span class="px-2 py-0.5 rounded-full bg-green-100 text-green-700 text-[11px] font-bold">✅ Cancelado</span>';
+                if (l.status === 'closed') return '<span class="px-2 py-0.5 rounded-full bg-gray-200 text-gray-600 text-[11px] font-bold">Cerrado</span>';
+                if (l.status === 'paused') return '<span class="px-2 py-0.5 rounded-full bg-yellow-100 text-yellow-800 text-[11px] font-bold">⏸ Pausado</span>';
+                return '<span class="px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-700 text-[11px] font-bold">Activo</span>';
+            };
+            const cards = loans.map(l => {
+                const total = loanTotal(l), repaid = loanRepaid(l), bal = loanBalance(l);
+                const pct = total > 0 ? Math.min(100, Math.round(repaid / total * 100)) : 0;
+                const open = l.status === 'active' || l.status === 'paused';
+                const est = open ? estimateLoanPlan(emp, { balance: bal, mode: l.mode, modeAmount: l.modeAmount, deadline: l.deadline }) : null;
+                const late = est && l.deadline && est.fits === false;
+                const hist = (l.repayments || []).slice().sort((a, b) => (a.date || '').localeCompare(b.date || '') || (a.timestamp || 0) - (b.timestamp || 0));
+                let running = total - (parseFloat(l.initialRepaid) || 0);
+                const histRows = ((parseFloat(l.initialRepaid) || 0) > 0 ? '<tr><td class="py-1">' + fmtD(l.date) + '</td><td>Ya devuelto al cargarlo</td><td class="text-right">$' + formatMoney(l.initialRepaid) + '</td><td class="text-right">$' + formatMoney(running) + '</td><td></td></tr>' : '') +
+                    hist.map(r => {
+                        running = Math.max(0, Math.round((running - (parseFloat(r.amount) || 0)) * 100) / 100);
+                        const what = r.kind === 'payroll' ? 'Sueldo' + (r.periodKey ? ' (' + escapeHtml(r.periodKey.replace(/-(1|2)$/, (m0, h) => h === '1' ? ' 1.ª q.' : ' 2.ª q.')) + ')' : '')
+                            : 'Pago extra' + (r.dest === 'cash' ? ' a Caja' : r.dest === 'bank' ? ' a Cuenta' : ' en mano al dueño');
+                        return '<tr class="border-t"><td class="py-1">' + fmtD(r.date) + '</td><td>' + what + '</td><td class="text-right">$' + formatMoney(r.amount) + '</td><td class="text-right">$' + formatMoney(running) + '</td><td class="text-right">' +
+                            (r.kind === 'extra' ? '<button onclick="removeLoanRepayment(\'' + l.id + '\', \'' + r.id + '\')" class="text-gray-400 hover:text-red-600 px-1" title="Borrar este pago">✕</button>' : '') + '</td></tr>';
+                    }).join('');
+                const modeOpts = (sel) => [['fixed', 'Cuota fija por quincena'], ['leave', 'Dejarle $X por quincena'], ['all', 'Todo el sueldo']].map(([v, t]) => '<option value="' + v + '"' + (v === sel ? ' selected' : '') + '>' + t + '</option>').join('');
+                return '<div class="border rounded-xl p-3 ' + (open ? 'bg-white' : 'bg-gray-50 opacity-80') + '">' +
+                    '<div class="flex flex-wrap items-center justify-between gap-2">' +
+                        '<p class="font-bold text-gray-800 break-words">' + escapeHtml(l.note || 'Préstamo') + '</p>' + statusBadge(l) + '</div>' +
+                    '<p class="text-xs text-gray-500">' + fmtD(l.date) + ' · ' + (l.origin === 'owner' ? '🧑 Plata tuya (dueño)' : '🏪 Del negocio, salió de ' + (l.source === 'bank' ? 'Cuenta' : 'Caja')) +
+                        ' · $' + formatMoney(l.amount) + ((parseFloat(l.interestPct) || 0) > 0 ? ' + ' + l.interestPct + '% = $' + formatMoney(total) : '') + '</p>' +
+                    '<div class="grid grid-cols-2 gap-2 my-2 text-sm">' +
+                        '<div class="bg-red-50 rounded-lg p-2"><p class="text-[11px] text-red-700">Saldo pendiente</p><p class="font-bold text-red-800 text-lg">$' + formatMoney(bal) + '</p></div>' +
+                        '<div class="bg-green-50 rounded-lg p-2"><p class="text-[11px] text-green-700">Devuelto</p><p class="font-bold text-green-800 text-lg">$' + formatMoney(repaid) + '</p></div></div>' +
+                    '<div class="h-3 rounded-full bg-gray-200 overflow-hidden"><div class="h-3 bg-green-500" style="width:' + pct + '%"></div></div>' +
+                    '<p class="text-[11px] text-gray-500 mt-0.5">' + pct + '% devuelto</p>' +
+                    (open ? '<p class="text-xs text-gray-700 mt-1">' + loanModeText(l) + (l.deadline ? ' · límite ' + fmtD(l.deadline) : '') + '</p>' +
+                        (l.status === 'paused' ? '<p class="text-xs text-yellow-800 mt-1">Pausado: no se descuenta del sueldo hasta reanudarlo.</p>'
+                            : (est.endDate ? '<p class="text-xs text-gray-700">Termina de pagar con el pago del <strong>' + fmtD(est.endDate) + '</strong> (' + est.quincenas + ' quincena' + (est.quincenas === 1 ? '' : 's') + ')</p>' : '<p class="text-xs text-orange-700">Con esta forma no devuelve nada por quincena.</p>')) +
+                        (late ? '<p class="text-xs text-red-700 font-bold mt-1">⚠️ Va atrasado: ' + (est.impossible ? 'no llega al ' + fmtD(l.deadline) + ' ni con todo el sueldo.' : 'para llegar al ' + fmtD(l.deadline) + ' hace falta una cuota de $' + formatMoney(est.neededPer) + ' o dejarle $' + formatMoney(est.neededLeave) + '.') + '</p>' : '') : '') +
+                    '<details class="mt-2"><summary class="text-xs font-bold text-indigo-700 cursor-pointer">Historial (' + (hist.length + ((parseFloat(l.initialRepaid) || 0) > 0 ? 1 : 0)) + ')</summary>' +
+                        (histRows ? '<div class="overflow-x-auto"><table class="w-full text-xs mt-1"><thead class="text-gray-500"><tr><th class="text-left">Fecha</th><th class="text-left">Qué</th><th class="text-right">Monto</th><th class="text-right">Saldo</th><th></th></tr></thead><tbody>' + histRows + '</tbody></table></div>' : '<p class="text-xs text-gray-400 py-1">Todavía no devolvió nada.</p>') +
+                    '</details>' +
+                    (open ? '<details class="mt-2"><summary class="text-xs font-bold text-indigo-700 cursor-pointer">💵 Pago extra</summary><div class="flex flex-wrap gap-2 mt-2 items-center">' +
+                            '<input id="loan-extra-amt-' + l.id + '" type="number" min="0" step="any" inputmode="decimal" placeholder="Monto" class="w-28 border rounded-lg px-2 py-2 text-sm">' +
+                            '<select id="loan-extra-dest-' + l.id + '" class="border rounded-lg px-2 py-2 text-sm bg-white"><option value="cash">Entra a Caja</option><option value="bank">Entra a Cuenta</option>' + (l.origin === 'owner' ? '<option value="hand">Me lo dio a mí en mano</option>' : '') + '</select>' +
+                            '<button onclick="addLoanExtraPayment(\'' + l.id + '\')" class="bg-green-600 hover:bg-green-700 text-white px-3 py-2 rounded-lg text-sm font-bold">Registrar</button></div></details>' +
+                        '<details class="mt-2"><summary class="text-xs font-bold text-indigo-700 cursor-pointer">✏️ Cambiar la forma de devolver</summary><div class="flex flex-wrap gap-2 mt-2 items-center">' +
+                            '<select id="loan-mode-' + l.id + '" class="border rounded-lg px-2 py-2 text-sm bg-white">' + modeOpts(l.mode) + '</select>' +
+                            '<input id="loan-mode-amt-' + l.id + '" type="number" min="0" step="any" inputmode="decimal" value="' + (parseFloat(l.modeAmount) || '') + '" placeholder="$ por quincena" class="w-28 border rounded-lg px-2 py-2 text-sm">' +
+                            '<label class="text-xs text-gray-600">Límite <input id="loan-deadline-' + l.id + '" type="date" value="' + (l.deadline || '') + '" class="border rounded-lg px-2 py-1.5 text-sm"></label>' +
+                            '<button onclick="saveLoanMode(\'' + l.id + '\')" class="bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-2 rounded-lg text-sm font-bold">Guardar</button></div></details>' +
+                        '<div class="flex flex-wrap gap-2 mt-3">' +
+                            '<button onclick="toggleLoanPause(\'' + l.id + '\')" class="px-3 py-2 rounded-lg text-xs font-bold bg-yellow-100 text-yellow-800 hover:bg-yellow-200">' + (l.status === 'paused' ? '▶️ Reanudar' : '⏸ Pausar') + '</button>' +
+                            '<button onclick="closeEmployeeLoan(\'' + l.id + '\')" class="px-3 py-2 rounded-lg text-xs font-bold bg-gray-100 text-gray-700 hover:bg-gray-200">Cerrar préstamo</button>' +
+                            (!(l.repayments || []).length ? '<button onclick="deleteEmployeeLoan(\'' + l.id + '\')" class="px-3 py-2 rounded-lg text-xs font-bold text-red-600 hover:bg-red-50">🗑 Borrar (lo cargué mal)</button>' : '') +
+                        '</div>' : '') +
+                '</div>';
+            }).join('');
+
+            const formOpen = !loans.some(l => l.status === 'active' || l.status === 'paused');
+            const form = '<details id="loan-new-box" class="border-2 border-dashed border-indigo-200 rounded-xl p-3"' + (formOpen ? ' open' : '') + '><summary class="font-bold text-indigo-700 cursor-pointer">+ Nuevo préstamo</summary>' +
+                '<div class="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-3 text-sm">' +
+                    '<label class="text-xs text-gray-600">Monto total $<input id="loan-new-amount" type="number" min="0" step="any" inputmode="decimal" oninput="updateLoanEstimate()" class="w-full border rounded-lg px-2 py-2 text-base mt-1"></label>' +
+                    '<label class="text-xs text-gray-600">Fecha<input id="loan-new-date" type="date" value="' + today + '" class="w-full border rounded-lg px-2 py-2 text-base mt-1"></label>' +
+                    '<label class="text-xs text-gray-600 sm:col-span-2">Nota<input id="loan-new-note" type="text" placeholder="ej. colegio Benja" class="w-full border rounded-lg px-2 py-2 text-base mt-1"></label>' +
+                    '<div class="sm:col-span-2"><p class="text-xs text-gray-600 mb-1">¿De dónde sale la plata?</p><div class="grid grid-cols-1 sm:grid-cols-2 gap-2">' +
+                        '<label class="flex items-start gap-2 border rounded-lg p-2 cursor-pointer"><input type="radio" name="loan-new-origin" value="owner" checked onchange="updateLoanEstimate()" class="mt-1"><span><strong>🧑 Dueño (mi plata)</strong><br><span class="text-[11px] text-gray-500">No mueve Caja ni Cuenta. Lo que devuelve entra como aporte tuyo.</span></span></label>' +
+                        '<label class="flex items-start gap-2 border rounded-lg p-2 cursor-pointer"><input type="radio" name="loan-new-origin" value="business" onchange="updateLoanEstimate()" class="mt-1"><span><strong>🏪 Negocio</strong><br><span class="text-[11px] text-gray-500">Sale de Caja o Cuenta. No es gasto ni sueldo.</span></span></label>' +
+                    '</div></div>' +
+                    '<label id="loan-new-source-wrap" class="text-xs text-gray-600 hidden">Sale de<select id="loan-new-source" class="w-full border rounded-lg px-2 py-2 text-base mt-1 bg-white"><option value="cash">💵 Caja</option><option value="bank">🏦 Cuenta</option></select></label>' +
+                    '<label class="text-xs text-gray-600">Forma de devolver<select id="loan-new-mode" onchange="updateLoanEstimate()" class="w-full border rounded-lg px-2 py-2 text-base mt-1 bg-white"><option value="fixed">Cuota fija por quincena</option><option value="leave">Dejarle $X por quincena</option><option value="all">Todo el sueldo hasta cancelar</option></select></label>' +
+                    '<label id="loan-new-mode-amount-wrap" class="text-xs text-gray-600"><span id="loan-new-mode-amount-label">Cuota por quincena $</span><input id="loan-new-mode-amount" type="number" min="0" step="any" inputmode="decimal" oninput="updateLoanEstimate()" class="w-full border rounded-lg px-2 py-2 text-base mt-1"></label>' +
+                    '<label class="text-xs text-gray-600">Fecha límite (opcional)<input id="loan-new-deadline" type="date" oninput="updateLoanEstimate()" onchange="updateLoanEstimate()" class="w-full border rounded-lg px-2 py-2 text-base mt-1"></label>' +
+                    '<label class="text-xs text-gray-600">Interés % (opcional)<input id="loan-new-interest" type="number" min="0" step="any" inputmode="decimal" value="0" oninput="updateLoanEstimate()" class="w-full border rounded-lg px-2 py-2 text-base mt-1"></label>' +
+                    '<label class="text-xs text-gray-600">Ya devuelto (si empezó antes) $<input id="loan-new-repaid" type="number" min="0" step="any" inputmode="decimal" value="0" oninput="updateLoanEstimate()" class="w-full border rounded-lg px-2 py-2 text-base mt-1"></label>' +
+                '</div>' +
+                '<div id="loan-new-estimate" class="text-xs text-gray-700 bg-indigo-50 rounded-lg p-2 mt-3 space-y-1"></div>' +
+                '<button onclick="createEmployeeLoan()" class="w-full mt-3 bg-indigo-600 hover:bg-indigo-700 text-white py-3 rounded-xl font-bold">Crear préstamo</button>' +
+            '</details>';
+
+            const owed = loans.filter(l => l.status === 'active' || l.status === 'paused').reduce((s, l) => s + loanBalance(l), 0);
+            modal.innerHTML = '<div class="bg-white rounded-2xl p-4 sm:p-6 max-w-lg w-full mx-2 sm:mx-4 max-h-[90vh] overflow-y-auto">' +
+                '<div class="flex justify-between items-center mb-1"><h3 class="text-xl font-bold text-indigo-700">💰 Préstamos de ' + escapeHtml(emp.name) + '</h3>' +
+                    '<button type="button" onclick="closeEmployeeLoans()" class="text-gray-400 hover:text-gray-600 p-2"><i class="fas fa-times text-xl"></i></button></div>' +
+                '<p class="text-xs text-gray-500 mb-3">' + (owed > 0 ? 'Debe en total $' + formatMoney(owed) + '. ' : '') + 'Se descuenta solo al registrar el pago de la quincena; el sueldo cuenta completo como gasto.</p>' +
+                '<div class="space-y-3">' + cards + form + '</div>' +
+                '<button type="button" onclick="closeEmployeeLoans()" class="w-full mt-4 bg-gray-200 text-gray-700 py-3 rounded-xl font-bold">Cerrar</button>' +
+            '</div>';
+            updateLoanEstimate();
+        }
+
+        function readLoanForm() {
+            const v = (id) => document.getElementById(id);
+            const num = (id) => Math.max(0, parseFloat(String((v(id) || {}).value || '').replace(',', '.')) || 0);
+            const origin = (document.querySelector('input[name="loan-new-origin"]:checked') || {}).value === 'business' ? 'business' : 'owner';
+            return {
+                amount: Math.round(num('loan-new-amount') * 100) / 100,
+                date: (v('loan-new-date') || {}).value || formatDateISO(new Date()),
+                note: ((v('loan-new-note') || {}).value || '').trim(),
+                origin,
+                source: (v('loan-new-source') || {}).value === 'bank' ? 'bank' : 'cash',
+                mode: ['fixed', 'leave', 'all'].includes((v('loan-new-mode') || {}).value) ? v('loan-new-mode').value : 'fixed',
+                modeAmount: Math.round(num('loan-new-mode-amount') * 100) / 100,
+                deadline: (v('loan-new-deadline') || {}).value || '',
+                interestPct: num('loan-new-interest'),
+                initialRepaid: Math.round(num('loan-new-repaid') * 100) / 100
+            };
+        }
+
+        function updateLoanEstimate() {
+            const box = document.getElementById('loan-new-estimate');
+            if (!box) return;
+            const f = readLoanForm();
+            const srcWrap = document.getElementById('loan-new-source-wrap');
+            if (srcWrap) srcWrap.classList.toggle('hidden', f.origin !== 'business');
+            const amtWrap = document.getElementById('loan-new-mode-amount-wrap');
+            if (amtWrap) amtWrap.classList.toggle('hidden', f.mode === 'all');
+            const lbl = document.getElementById('loan-new-mode-amount-label');
+            if (lbl) lbl.textContent = f.mode === 'leave' ? 'Dejarle por quincena $' : 'Cuota por quincena $';
+            const emp = (appState.employees || []).find(e => e.id === loansModalEmpId);
+            if (!emp || !(f.amount > 0)) { box.innerHTML = '<p class="text-gray-500">Poné el monto para ver en cuánto tiempo lo devuelve.</p>'; return; }
+            const total = Math.round(f.amount * (1 + f.interestPct / 100) * 100) / 100;
+            const balance = Math.max(0, Math.round((total - f.initialRepaid) * 100) / 100);
+            box.innerHTML = (f.interestPct > 0 ? '<p>Con el ' + f.interestPct + '% de interés devuelve $' + formatMoney(total) + '.</p>' : '') +
+                (f.initialRepaid > 0 ? '<p>Falta devolver $' + formatMoney(balance) + '.</p>' : '') +
+                loanEstimateHtml(estimateLoanPlan(emp, { balance, mode: f.mode, modeAmount: f.modeAmount, deadline: f.deadline }), f.mode, f.deadline);
+        }
+
+        async function createEmployeeLoan() {
+            const emp = (appState.employees || []).find(e => e.id === loansModalEmpId);
+            if (!emp) return;
+            const f = readLoanForm();
+            if (!(f.amount > 0)) { showNotification('Poné el monto del préstamo', 'error'); return; }
+            if (f.mode === 'fixed' && !(f.modeAmount > 0)) { showNotification('Poné la cuota por quincena', 'error'); return; }
+            const total = Math.round(f.amount * (1 + f.interestPct / 100) * 100) / 100;
+            if (f.initialRepaid > total) { showNotification('Lo ya devuelto no puede ser más que el préstamo', 'error'); return; }
+            if (f.origin === 'business') {
+                if (!requireCashOpeningFor(() => createEmployeeLoan())) return;
+                const have = parseFloat(f.source === 'bank' ? appState.bank : appState.cash) || 0;
+                if (f.amount > have) { showNotification('No hay suficiente en ' + (f.source === 'bank' ? 'Cuenta' : 'Caja'), 'error'); return; }
+            }
+            const est = estimateLoanPlan(emp, { balance: Math.max(0, total - f.initialRepaid), mode: f.mode, modeAmount: f.modeAmount, deadline: f.deadline });
+            const msg = '¿Crear el préstamo a ' + emp.name + '?\n\n' +
+                '• $' + formatMoney(f.amount) + (f.interestPct > 0 ? ' + ' + f.interestPct + '% = $' + formatMoney(total) : '') + (f.note ? ' — ' + f.note : '') + '\n' +
+                '• ' + (f.origin === 'owner' ? 'Plata tuya: no mueve Caja ni Cuenta' : 'Del negocio: salen $' + formatMoney(f.amount) + ' de ' + (f.source === 'bank' ? 'Cuenta' : 'Caja') + ' (no es gasto)') + '\n' +
+                '• ' + loanModeText(f) + '\n' +
+                (f.initialRepaid > 0 ? '• Ya devolvió $' + formatMoney(f.initialRepaid) + '\n' : '') +
+                (est.endDate ? '• Termina con el pago del ' + est.endDate.split('-').reverse().join('/') : '');
+            if (!(await showConfirmModal(msg))) return;
+            const now = Date.now();
+            const loan = touchEmp({
+                id: 'LOAN-' + now, employeeId: emp.id, amount: f.amount, date: f.date, note: f.note, origin: f.origin, source: f.origin === 'business' ? f.source : null,
+                mode: f.mode, modeAmount: f.mode === 'all' ? 0 : f.modeAmount, deadline: f.deadline || null, interestPct: f.interestPct, initialRepaid: f.initialRepaid,
+                repayments: [], status: total - f.initialRepaid > 0 ? 'active' : 'paid', createdAt: now, user: appState.currentUser ? appState.currentUser.name : null
+            });
+            if (!Array.isArray(appState.employeeLoans)) appState.employeeLoans = [];
+            appState.employeeLoans.push(loan);
+            if (f.origin === 'business') {
+                if (f.source === 'bank') appState.bank -= f.amount; else appState.cash -= f.amount;
+                if (!Array.isArray(appState.capitalAdjustments)) appState.capitalAdjustments = [];
+                // Sale de la caja (el arqueo lo cuenta) pero no es aporte ni gasto: en Capital pasa a "Préstamos por cobrar"
+                appState.capitalAdjustments.push({ id: 'ADJ-LOAN-OUT-' + loan.id, date: formatDateISO(new Date(now)), amount: -f.amount, target: f.source, concept: 'Préstamo a ' + emp.name + (f.note ? ' (' + f.note + ')' : ''), loanId: loan.id, user: loan.user, timestamp: now });
+            }
+            saveToLocalStorage();
+            renderEmployeeLoansModal(true);
+            renderEmployeesSection();
+            renderAll();
+            showNotification('💰 Préstamo de $' + formatMoney(f.amount) + ' a ' + emp.name + ' creado', 'success');
+        }
+
+        async function addLoanExtraPayment(loanId) {
+            const l = getEmployeeLoans().find(x => x.id === loanId);
+            if (!l) return;
+            const emp = (appState.employees || []).find(e => e.id === l.employeeId);
+            const amtEl = document.getElementById('loan-extra-amt-' + loanId);
+            const dest = (document.getElementById('loan-extra-dest-' + loanId) || {}).value || 'cash';
+            let amount = Math.round((parseFloat(String((amtEl || {}).value || '').replace(',', '.')) || 0) * 100) / 100;
+            const bal = loanBalance(l);
+            if (!(amount > 0)) { showNotification('Poné el monto', 'error'); return; }
+            if (amount > bal) amount = bal;
+            if (dest !== 'hand' && !requireCashOpeningFor(() => addLoanExtraPayment(loanId))) return;
+            const where = dest === 'cash' ? 'entra a Caja' : dest === 'bank' ? 'entra a Cuenta' : 'te lo dio a vos en mano (no toca Caja ni Cuenta)';
+            if (!(await showConfirmModal('¿Registrar pago extra de $' + formatMoney(amount) + ' de ' + (emp ? emp.name : 'el empleado') + '?\nLa plata ' + where + '.' +
+                (l.origin === 'owner' && dest !== 'hand' ? '\nComo el préstamo era tuyo, cuenta como aporte del dueño.' : '') + '\nSaldo después: $' + formatMoney(bal - amount)))) return;
+            const loan = getEmployeeLoans().find(x => x.id === loanId);
+            if (!loan) return;
+            const now = Date.now();
+            const today = formatDateISO(new Date(now));
+            const rep = { id: 'LREP-' + now, date: today, amount, kind: 'extra', dest, timestamp: now };
+            if (dest === 'cash' || dest === 'bank') {
+                if (dest === 'bank') appState.bank += amount; else appState.cash += amount;
+                if (!Array.isArray(appState.capitalAdjustments)) appState.capitalAdjustments = [];
+                rep.adjId = (loan.origin === 'owner' ? 'ADJ-MANUAL-LOAN-' : 'ADJ-LOAN-IN-') + now;
+                appState.capitalAdjustments.push({ id: rep.adjId, date: today, amount, target: dest, concept: 'Devolución préstamo ' + (emp ? emp.name : '') + (loan.note ? ' (' + loan.note + ')' : ''), loanId: loan.id, user: appState.currentUser ? appState.currentUser.name : null, timestamp: now });
+            }
+            loan.repayments = (loan.repayments || []).concat(rep);
+            if (loanBalance(loan) <= 0) { loan.status = 'paid'; loan.paidAt = now; }
+            touchEmp(loan);
+            saveToLocalStorage();
+            renderEmployeeLoansModal();
+            renderEmployeesSection();
+            renderAll();
+            showNotification('Pago de $' + formatMoney(amount) + ' registrado' + (loan.status === 'paid' ? ': ¡préstamo cancelado!' : ''), 'success');
+        }
+
+        async function removeLoanRepayment(loanId, repId) {
+            const l = getEmployeeLoans().find(x => x.id === loanId);
+            const r = l && (l.repayments || []).find(x => x.id === repId && x.kind === 'extra');
+            if (!r) return;
+            const where = r.dest === 'cash' ? ' Sale de Caja.' : r.dest === 'bank' ? ' Sale de Cuenta.' : '';
+            if (!(await showConfirmModal('¿Borrar el pago extra de $' + formatMoney(r.amount) + ' del ' + r.date + '?' + where + ' El saldo vuelve a subir.'))) return;
+            const loan = getEmployeeLoans().find(x => x.id === loanId);
+            if (!loan) return;
+            if (r.dest === 'bank') appState.bank -= r.amount; else if (r.dest === 'cash') appState.cash -= r.amount;
+            if (r.adjId) appState.capitalAdjustments = (appState.capitalAdjustments || []).filter(a => a.id !== r.adjId);
+            loan.repayments = (loan.repayments || []).filter(x => x.id !== repId);
+            if (loan.status === 'paid' && loanBalance(loan) > 0) loan.status = 'active';
+            touchEmp(loan);
+            saveToLocalStorage();
+            renderEmployeeLoansModal();
+            renderEmployeesSection();
+            renderAll();
+        }
+
+        function saveLoanMode(loanId) {
+            const l = getEmployeeLoans().find(x => x.id === loanId);
+            if (!l) return;
+            const mode = (document.getElementById('loan-mode-' + loanId) || {}).value;
+            const amt = Math.round(Math.max(0, parseFloat(String((document.getElementById('loan-mode-amt-' + loanId) || {}).value || '').replace(',', '.')) || 0) * 100) / 100;
+            if (!['fixed', 'leave', 'all'].includes(mode)) return;
+            if (mode === 'fixed' && !(amt > 0)) { showNotification('Poné la cuota por quincena', 'error'); return; }
+            l.mode = mode;
+            l.modeAmount = mode === 'all' ? 0 : amt;
+            l.deadline = (document.getElementById('loan-deadline-' + loanId) || {}).value || null;
+            touchEmp(l);
+            saveToLocalStorage();
+            renderEmployeeLoansModal();
+            renderEmployeePeriod();
+            showNotification('Forma de devolver actualizada: ' + loanModeText(l), 'success');
+        }
+
+        function toggleLoanPause(loanId) {
+            const l = getEmployeeLoans().find(x => x.id === loanId);
+            if (!l || !(l.status === 'active' || l.status === 'paused')) return;
+            l.status = l.status === 'paused' ? 'active' : 'paused';
+            touchEmp(l);
+            saveToLocalStorage();
+            renderEmployeeLoansModal();
+            renderEmployeePeriod();
+            showNotification(l.status === 'paused' ? '⏸ Préstamo pausado: no se descuenta del sueldo' : '▶️ Préstamo reanudado', 'success');
+        }
+
+        async function closeEmployeeLoan(loanId) {
+            const l = getEmployeeLoans().find(x => x.id === loanId);
+            if (!l) return;
+            const bal = loanBalance(l);
+            const msg = '¿Cerrar este préstamo?' + (bal > 0
+                ? '\nFaltaban $' + formatMoney(bal) + ': no se le descuentan más.' + (l.origin === 'business' ? ' Como era plata del negocio, eso se da por perdido y baja el Capital.' : ' Como era plata tuya, no cambia los números del negocio.')
+                : '');
+            if (!(await showConfirmModal(msg))) return;
+            const loan = getEmployeeLoans().find(x => x.id === loanId);
+            if (!loan) return;
+            loan.status = 'closed';
+            loan.closedAt = Date.now();
+            loan.closedBalance = bal;
+            touchEmp(loan);
+            saveToLocalStorage();
+            renderEmployeeLoansModal();
+            renderEmployeesSection();
+            renderAll();
+        }
+
+        async function deleteEmployeeLoan(loanId) {
+            const l = getEmployeeLoans().find(x => x.id === loanId);
+            if (!l || (l.repayments || []).length) return;
+            if (!(await showConfirmModal('¿Borrar este préstamo de $' + formatMoney(l.amount) + '?' + (l.origin === 'business' ? ' La plata vuelve a ' + (l.source === 'bank' ? 'Cuenta' : 'Caja') + '.' : '')))) return;
+            const loan = getEmployeeLoans().find(x => x.id === loanId);
+            if (!loan) return;
+            if (loan.origin === 'business') {
+                const adjId = 'ADJ-LOAN-OUT-' + loan.id;
+                if ((appState.capitalAdjustments || []).some(a => a.id === adjId)) {
+                    if (loan.source === 'bank') appState.bank += loan.amount; else appState.cash += loan.amount;
+                    appState.capitalAdjustments = appState.capitalAdjustments.filter(a => a.id !== adjId);
+                }
+            }
+            loan.status = 'deleted';
+            touchEmp(loan);
+            saveToLocalStorage();
+            renderEmployeeLoansModal();
+            renderEmployeesSection();
+            renderAll();
+        }
+
+        // Vista previa en la quincena (no registra nada)
+        function renderEmployeeLoanPreview(emp, c) {
+            const fmtD = (ds) => { const [y, m, d] = ds.split('-'); return d + '/' + m; };
+            if (c.payment) {
+                const ded = parseFloat(c.payment.loanDeduction) || 0;
+                if (!(ded > 0)) return '';
+                return '<div class="mt-2 p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-sm flex flex-wrap gap-x-4 gap-y-1 items-center">' +
+                    '<span>💰 Devolvió <strong>$' + formatMoney(ded) + '</strong> del préstamo en este pago</span><span>En mano: <strong>$' + formatMoney(c.payment.amount) + '</strong></span>' +
+                    '<span class="text-green-700 font-bold">Le debés: $0</span>' +
+                    '<button onclick="openEmployeeLoans(\'' + emp.id + '\')" class="text-xs font-bold text-indigo-700 underline">Ver préstamos</button></div>';
+            }
+            const loans = getEmployeeLoans(emp.id).filter(isLoanCollecting);
+            if (!loans.length) return '';
+            const base = Math.max(0, Math.round((c.earnedToDateAmount - c.advancesAmount - c.carryIn) * 100) / 100);
+            const now = planLoanDeductions(emp.id, base);
+            const full = planLoanDeductions(emp.id, c.amount);
+            const owed = loans.reduce((s, l) => s + loanBalance(l), 0);
+            return '<div class="mt-2 p-3 rounded-xl bg-indigo-50 border border-indigo-200">' +
+                '<div class="flex flex-wrap items-center justify-between gap-2 mb-2"><p class="text-sm font-bold text-indigo-800">💰 Préstamo (debe $' + formatMoney(owed) + ') — vista previa, no registra nada</p>' +
+                    '<button onclick="openEmployeeLoans(\'' + emp.id + '\')" class="text-xs font-bold text-indigo-700 underline">Ver préstamos</button></div>' +
+                '<div class="grid grid-cols-1 sm:grid-cols-3 gap-2 text-sm">' +
+                    '<div class="bg-white rounded-lg p-2"><p class="text-[11px] text-gray-500">Ganado hasta hoy</p><p class="font-bold">$' + formatMoney(c.earnedToDateAmount) + '</p>' + (c.advancesAmount > 0 || c.carryIn > 0 ? '<p class="text-[10px] text-gray-500">menos adelantos: $' + formatMoney(base) + '</p>' : '') + '</div>' +
+                    '<div class="bg-white rounded-lg p-2"><p class="text-[11px] text-gray-500">Para el empleado</p><p class="font-bold text-indigo-800">$' + formatMoney(Math.max(0, base - now.total)) + '</p></div>' +
+                    '<div class="bg-white rounded-lg p-2"><p class="text-[11px] text-gray-500">Va a devolver</p><p class="font-bold text-green-700">$' + formatMoney(now.total) + '</p></div>' +
+                '</div>' +
+                '<p class="text-[11px] text-indigo-700 mt-2">Con la quincena completa, el ' + fmtD(c.payDate) + ': pagale en mano <strong>$' + formatMoney(Math.max(0, c.amount - full.total)) + '</strong> y devuelve <strong>$' + formatMoney(full.total) + '</strong>. El descuento se aplica recién al tocar "Registrar pago".</p>' +
+            '</div>';
+        }
+
+        Object.assign(window, { openEmployeeLoans, closeEmployeeLoans, updateLoanEstimate, createEmployeeLoan, addLoanExtraPayment, removeLoanRepayment, saveLoanMode, toggleLoanPause, closeEmployeeLoan, deleteEmployeeLoan });
 
         // ---------- Adelantos de sueldo ----------
         // Sale de Caja/Cuenta hoy como gasto de sueldo, pero cuenta para la ganancia del mes de la
@@ -22872,6 +23401,7 @@
                         '<div class="flex flex-wrap items-center gap-2">' +
                             '<button onclick="clockToggleEmployee(\'' + emp.id + '\')" class="px-3 py-1.5 rounded-lg text-xs font-bold ' + (open ? 'bg-orange-500 hover:bg-orange-600' : 'bg-green-600 hover:bg-green-700') + ' text-white">' + (open ? 'Fichar salida' : 'Fichar entrada') + '</button>' +
                             '<button onclick="openEmployeeSchedule(\'' + emp.id + '\')" class="px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-100 text-indigo-700 hover:bg-indigo-200">Horario</button>' +
+                            (() => { const owed = getEmployeeLoans(emp.id).filter(l => l.status === 'active' || l.status === 'paused').reduce((s2, l) => s2 + loanBalance(l), 0); return '<button onclick="openEmployeeLoans(\'' + emp.id + '\')" class="px-3 py-1.5 rounded-lg text-xs font-bold bg-emerald-100 text-emerald-800 hover:bg-emerald-200">💰 Préstamos' + (owed > 0 ? ' · debe $' + formatMoney(owed) : '') + '</button>'; })() +
                             '<button onclick="openClockModal(\'' + emp.id + '\', null)" class="px-3 py-1.5 rounded-lg text-xs font-bold bg-gray-100 text-gray-700 hover:bg-gray-200" title="Cargar un fichaje a mano (ej. se olvidó de fichar)">+ Fichaje a mano</button>' +
                             '<select onchange="setEmployeeUser(\'' + emp.id + '\', this.value)" class="border rounded-lg px-2 py-1 text-xs bg-white" title="Usuario de la app vinculado">' + userOptions(emp.userId) + '</select>' +
                             '<button onclick="toggleEmployeeActive(\'' + emp.id + '\')" class="text-gray-500 hover:text-gray-700 p-1" title="' + (emp.active === false ? 'Activar' : 'Desactivar') + '"><i class="fas ' + (emp.active === false ? 'fa-toggle-off' : 'fa-toggle-on') + '"></i></button>' +
@@ -22920,10 +23450,11 @@
                     '<div class="bg-indigo-50 rounded-xl p-3"><p class="text-xs text-indigo-700">A pagar</p><p class="font-bold text-indigo-800 text-lg">$' + formatMoney(c.amount) + '</p><p class="text-[10px] text-indigo-700">el ' + fmtD(c.payDate) + ' (4.º día hábil)' + (c.advancesAmount > 0 || c.carryIn > 0 ? '<br>de $' + formatMoney(c.grossAmount) + ' menos adelantos' : '') + '</p>' +
                         (c.carryOut > 0 ? '<p class="text-[10px] text-red-700 font-bold mt-1">Debe $' + formatMoney(c.carryOut) + ': se descuenta de la próxima quincena</p>' : '') + '</div>' +
                     '<div class="rounded-xl p-3 flex items-center justify-center">' + (c.payment
-                        ? '<div class="text-center"><p class="text-xs text-green-700 font-bold">✅ Pagado $' + formatMoney(c.payment.amount) + '<br>el ' + fmtD(c.payment.date) + (c.payment.fiadoDiscount ? '<br>+ $' + formatMoney(c.payment.fiadoDiscount) + ' de fiado' : '') + '</p>' +
+                        ? '<div class="text-center"><p class="text-xs text-green-700 font-bold">✅ Pagado $' + formatMoney(c.payment.amount) + '<br>el ' + fmtD(c.payment.date) + (c.payment.fiadoDiscount ? '<br>+ $' + formatMoney(c.payment.fiadoDiscount) + ' de fiado' : '') + (c.payment.loanDeduction ? '<br>+ $' + formatMoney(c.payment.loanDeduction) + ' de préstamo' : '') + '</p>' +
                           '<button onclick="undoPayrollPayment(\'' + c.payment.id + '\')" class="mt-1 text-[11px] text-gray-400 hover:text-red-600 underline" title="Deshacer el pago (la plata vuelve)">Deshacer</button></div>'
                         : '<button onclick="registerPayrollPayment(\'' + emp.id + '\', \'' + c.q.key + '\')" class="w-full bg-indigo-600 hover:bg-indigo-700 text-white py-2 rounded-lg font-bold text-xs">Registrar pago</button>') + '</div>' +
                   '</div>' +
+                  renderEmployeeLoanPreview(emp, c) +
                   (getEmployeePendingFiados(emp).length ? '<p class="text-xs text-amber-700 mt-2">🤝 Tiene $' + formatMoney(getEmployeePendingFiados(emp).reduce((sum, s) => sum + s.total, 0)) + ' de fiado sin cobrar: al registrar el pago podés descontarlo del sueldo.</p>' : '') +
                   (c.missingOutDays.length ? '<p class="text-xs text-orange-600 mt-2">⚠️ Fichajes sin salida: ' + c.missingOutDays.map(fmtD).join(', ') + ' — se tomaron hasta el fin del turno; corregilos abajo.</p>' : '') +
                   '<p class="text-[11px] text-gray-400 mt-2">Los días que todavía no pasaron se cuentan como cumplidos. El monto se actualiza solo con cada fichaje.</p>';
@@ -24018,7 +24549,7 @@
                 
                 // Inversión total = capital inicial + inyecciones de capital del dueño
                 const capitalInjected = appState.capitalAdjustments
-                    .filter(adj => adj.amount > 0 && !String(adj.id || '').startsWith('ADJ-OWNERBUY-'))
+                    .filter(adj => adj.amount > 0 && !String(adj.id || '').startsWith('ADJ-OWNERBUY-') && !String(adj.id || '').startsWith('ADJ-LOAN-'))
                     .reduce((sum, adj) => sum + adj.amount, 0);
                 const totalInvested = (appState.initialCapital || 0) + capitalInjected;
                 
@@ -30079,6 +30610,21 @@ No alcanza para todo: "Con la plata de hoy" es lo que conviene comprar primero (
             const d = parseInt(appState.comprasSettings && appState.comprasSettings.targetDays);
             return d > 0 ? d : 14;
         }
+        const COMPRAS_MIN_STOCK_DAYS = 7;
+        // Mínimo en góndola (Compras): por defecto 3; 0 = sin mínimo.
+        function getComprasMinShelf() {
+            const v = appState.comprasSettings ? appState.comprasSettings.minShelf : undefined;
+            const n = parseInt(v);
+            return isNaN(n) ? 3 : Math.max(0, n);
+        }
+        function saveComprasMinShelf(value) {
+            const n = parseInt(value);
+            if (isNaN(n) || n < 0) { showNotification('Mínimo inválido', 'error'); renderComprasSugerido(); return; }
+            appState.comprasSettings = { ...(appState.comprasSettings || {}), minShelf: n };
+            saveToLocalStorage(false);
+            renderComprasSugerido();
+        }
+        window.saveComprasMinShelf = saveComprasMinShelf;
         function saveComprasTargetDays(value) {
             const d = parseInt(value);
             if (!(d > 0)) { showNotification('Días inválidos', 'error'); renderComprasSugerido(); return; }
@@ -30121,10 +30667,15 @@ No alcanza para todo: "Con la plata de hoy" es lo que conviene comprar primero (
                 });
                 const from28 = dayISO(28), from7 = dayISO(7);
                 const byProduct = new Map();
-                moves.forEach((list, id) => byProduct.set(id, {
-                    month: computeStockDayDemand({ movements: list, from: from28, to, isOpenDow: isOpenDay }),
-                    week: computeStockDayDemand({ movements: list, from: from7, to, isOpenDow: isOpenDay })
-                }));
+                moves.forEach((list, id) => {
+                    let lastSale = 0;
+                    list.forEach(m => { if (m.reason === 'sale' && (Number(m.delta) || 0) < 0 && (m.timestamp || 0) > lastSale) lastSale = m.timestamp || 0; });
+                    byProduct.set(id, {
+                        month: computeStockDayDemand({ movements: list, from: from28, to, isOpenDow: isOpenDay }),
+                        week: computeStockDayDemand({ movements: list, from: from7, to, isOpenDow: isOpenDay }),
+                        lastSale
+                    });
+                });
                 comprasDemandCache = { key, byProduct };
             }
             return comprasDemandCache.byProduct.get(productId) || null;
@@ -30134,10 +30685,23 @@ No alcanza para todo: "Con la plata de hoy" es lo que conviene comprar primero (
             const days = getComprasTargetDays();
             const safety = getRotationSettings().safetyPct;
             const dem = getComprasDemand(product.id);
-            const daily = dem && dem.month ? dem.month.demandDaily : 0;
+            // Con pocos días con stock en el mes, el promedio se dispara (1 venta en el único día con
+            // stock = "1 por día": sugería 17 de algo que vende 1 por semana). Lo vendido se reparte
+            // en al menos COMPRAS_MIN_STOCK_DAYS días.
+            const m = dem && dem.month ? dem.month : null;
+            const daily = m && m.stockDays > 0 ? Math.max(0, m.sold) / Math.max(m.stockDays, COMPRAS_MIN_STOCK_DAYS) : 0;
             const week = dem && dem.week ? dem.week : null;
             const stock = getProductStock(product);
-            const suggested = Math.max(0, Math.ceil(daily * days * (1 + safety / 100) - stock - 1e-9));
+            let suggested = Math.max(0, Math.ceil(daily * days * (1 + safety / 100) - stock - 1e-9));
+            // Mínimo en góndola: aunque venda poco, que haya al menos N (si vendió en los últimos 60 días).
+            const minShelf = getComprasMinShelf();
+            const isWeight = product.saleByWeight && product.weightPerUnit > 0;
+            const soldRecently = !!dem && dem.lastSale > Date.now() - 60 * 86400000;
+            let byMinShelf = false;
+            if (minShelf > 0 && !isWeight && soldRecently && stock < minShelf) {
+                const need = Math.ceil(minShelf - Math.max(0, stock) - 1e-9);
+                if (need > suggested) { suggested = need; byMinShelf = true; }
+            }
             const daysLeft = daily > 0 ? Math.max(0, stock) / daily : Infinity;
             let trend = 0;
             if (daily > 0 && week && week.stockDays > 0) {
@@ -30146,7 +30710,7 @@ No alcanza para todo: "Con la plata de hoy" es lo que conviene comprar primero (
                 else if (ratio < 0.7) trend = -1;
             }
             const daysOut = dem && dem.month ? dem.month.daysOut || 0 : 0;
-            return { daily, weekSold: week ? Math.max(0, week.sold) : 0, weekDaily: week ? week.demandDaily : 0, trend, stock, daysLeft, suggested, daysOut, urgent: daysLeft <= 3 };
+            return { daily, weekSold: week ? Math.max(0, week.sold) : 0, weekDaily: week ? week.demandDaily : 0, trend, stock, daysLeft, suggested, daysOut, urgent: daysLeft <= 3, byMinShelf, minShelf };
         }
 
         // Vida útil (aprendida de compras o cargada a mano) contra lo sugerido: si se puede
@@ -30277,6 +30841,8 @@ No alcanza para todo: "Con la plata de hoy" es lo que conviene comprar primero (
         function renderComprasSugerido() {
             const daysInput = document.getElementById('compras-target-days');
             if (daysInput && document.activeElement !== daysInput) daysInput.value = getComprasTargetDays();
+            const minInput = document.getElementById('compras-min-shelf');
+            if (minInput && document.activeElement !== minInput) minInput.value = getComprasMinShelf();
             const rows = computeComprasSuggestions();
             const sel = document.getElementById('compras-sug-supplier');
             const current = sel ? sel.value : '';
@@ -30289,7 +30855,7 @@ No alcanza para todo: "Con la plata de hoy" es lo que conviene comprar primero (
             renderComprasBudget(applyComprasBudget(rows));
             const shown = filter ? rows.filter(r => r.supplier === filter) : rows;
             const info = document.getElementById('compras-sug-info');
-            if (info) info.textContent = `Sugerido = venta por día con stock (últimas 4 semanas, sin días cerrados) × ${getComprasTargetDays()} días × (1 + ${getRotationSettings().safetyPct}% de margen) − stock. En rojo: alcanza para 3 días o menos. Pico/Prom = lo que vendió en su mejor semana y en una semana promedio (todo el historial).`;
+            if (info) info.textContent = `Sugerido = venta por día con stock (últimas 4 semanas, sin días cerrados) × ${getComprasTargetDays()} días × (1 + ${getRotationSettings().safetyPct}% de margen) − stock (con menos de 7 días con stock, lo vendido se reparte en 7). Nunca menos que el mínimo en góndola (${getComprasMinShelf()}). En rojo: alcanza para 3 días o menos. Pico/Prom = lo que vendió en su mejor semana y en una semana promedio (todo el historial).`;
             const container = document.getElementById('compras-sug-list');
             if (!container) return;
             if (shown.length === 0) {
@@ -30342,6 +30908,7 @@ No alcanza para todo: "Con la plata de hoy" es lo que conviene comprar primero (
                                 <p class="text-xs text-gray-500">Venta/día con stock: <b>${comprasQtyText(Math.round(r.daily * 10) / 10)}</b> · <span class="${r.urgent ? 'text-red-600 font-bold' : ''}">Alcanza: ${comprasDaysText(r.daysLeft)} días</span></p>
                                 ${peakText}
                                 ${outText}
+                                ${r.byMinShelf ? `<p class="text-[11px] text-indigo-700 font-medium">🧺 Para tener al menos ${r.minShelf} en góndola (aunque venda poco)</p>` : ''}
                                 ${getComprasShelfLifeNote(r.product, r.daily, Math.max(0, r.stock), r.suggested)}
                             </div>
                             <div class="flex items-center gap-2 ml-auto">
@@ -33127,7 +33694,7 @@ RESULTADOS:
             appState.expiryHistory = Array.isArray(appState.expiryHistory) ? appState.expiryHistory : [];
             appState.recurringExpenses = Array.isArray(appState.recurringExpenses) ? appState.recurringExpenses : [];
             appState.scheduledPayments = Array.isArray(appState.scheduledPayments) ? appState.scheduledPayments : [];
-            for (const k of ['employees', 'timeClock', 'attendanceDays', 'payrollPayments', 'stockoutEvents', 'stockHistoryRebuilt', 'stockHistoryAliases', 'monthlyCloses']) appState[k] = Array.isArray(appState[k]) ? appState[k] : [];
+            for (const k of ['employees', 'timeClock', 'attendanceDays', 'payrollPayments', 'employeeLoans', 'stockoutEvents', 'stockHistoryRebuilt', 'stockHistoryAliases', 'monthlyCloses']) appState[k] = Array.isArray(appState[k]) ? appState[k] : [];
             appState.suppliers = Array.isArray(appState.suppliers) ? appState.suppliers : [];
             appState.businessHours = Array.isArray(appState.businessHours) && appState.businessHours.length === 7
                 ? appState.businessHours
@@ -35210,7 +35777,8 @@ RESULTADOS:
                 main_employees: 'employees',
                 main_timeClock: 'timeClock',
                 main_attendanceDays: 'attendanceDays',
-                main_payrollPayments: 'payrollPayments'
+                main_payrollPayments: 'payrollPayments',
+                main_employeeLoans: 'employeeLoans'
             };
         }
 
@@ -36510,6 +37078,7 @@ RESULTADOS:
                 appState.timeClock = smartMergeArrays(appState.timeClock || [], data.timeClock || []);
                 appState.attendanceDays = smartMergeArrays(appState.attendanceDays || [], data.attendanceDays || []);
                 appState.payrollPayments = smartMergeArrays(appState.payrollPayments || [], data.payrollPayments || []);
+                appState.employeeLoans = smartMergeArrays(appState.employeeLoans || [], data.employeeLoans || []);
                 if (data.payrollSettings && typeof data.payrollSettings === 'object' && (parseInt(data.payrollSettings.updatedAt) || 0) > (parseInt((appState.payrollSettings || {}).updatedAt) || 0)) appState.payrollSettings = { ...data.payrollSettings };
                 appState.billedDays = smartMergeArrays(appState.billedDays || [], data.billedDays || []);
                 appState.guestLogs = smartMergeArrays(appState.guestLogs || [], data.guestLogs || []);
@@ -36615,6 +37184,7 @@ RESULTADOS:
                 appState.timeClock = smartMergeArrays(appState.timeClock || [], data.timeClock || []);
                 appState.attendanceDays = smartMergeArrays(appState.attendanceDays || [], data.attendanceDays || []);
                 appState.payrollPayments = smartMergeArrays(appState.payrollPayments || [], data.payrollPayments || []);
+                appState.employeeLoans = smartMergeArrays(appState.employeeLoans || [], data.employeeLoans || []);
                 if (data.payrollSettings && typeof data.payrollSettings === 'object' && (parseInt(data.payrollSettings.updatedAt) || 0) > (parseInt((appState.payrollSettings || {}).updatedAt) || 0)) appState.payrollSettings = { ...data.payrollSettings };
                 appState.billedDays = smartMergeArrays(appState.billedDays || [], data.billedDays || []);
                 appState.guestLogs = smartMergeArrays(appState.guestLogs || [], data.guestLogs || []);
@@ -37728,7 +38298,7 @@ RESULTADOS:
                     appState.losses = Array.isArray(appState.losses) ? appState.losses : [];
                     appState.recurringExpenses = Array.isArray(appState.recurringExpenses) ? appState.recurringExpenses : [];
                     appState.scheduledPayments = Array.isArray(appState.scheduledPayments) ? appState.scheduledPayments : [];
-                    for (const k of ['employees', 'timeClock', 'attendanceDays', 'payrollPayments', 'stockoutEvents', 'stockHistoryRebuilt', 'stockHistoryAliases', 'monthlyCloses']) appState[k] = Array.isArray(appState[k]) ? appState[k] : [];
+                    for (const k of ['employees', 'timeClock', 'attendanceDays', 'payrollPayments', 'employeeLoans', 'stockoutEvents', 'stockHistoryRebuilt', 'stockHistoryAliases', 'monthlyCloses']) appState[k] = Array.isArray(appState[k]) ? appState[k] : [];
                     if (!appState.cashFlowSettings || typeof appState.cashFlowSettings !== 'object') {
                         appState.cashFlowSettings = { projectionDays: 30, estimatedDailyIncome: null, lowBalanceThreshold: 0 };
                     } else {

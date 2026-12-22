@@ -22886,30 +22886,68 @@
                 });
             return { items, total: Math.round(items.reduce((s, i) => s + i.amount, 0) * 100) / 100 };
         }
-        // Con ese ritmo, cuántas quincenas tarda y si llega a la fecha límite
+        // La quincena sin pagar más vieja (hasta 24 para atrás): de ahí arranca el descuento,
+        // porque al pagar una quincena atrasada también se descuenta el préstamo.
+        function getOldestUnpaidQuincena(emp, nowMs) {
+            let q = getQuincena(formatDateISO(new Date(nowMs)));
+            let oldest = getPayrollPayment(emp.id, q.key) ? null : q;
+            for (let i = 0; i < 24; i++) {
+                const prev = shiftQuincena(q, -1);
+                if (getPayrollPayment(emp.id, prev.key)) break;
+                const c = computeEmployeeQuincena(emp, prev, nowMs);
+                if (!c.configured || !(c.grossAmount > 0)) break;
+                oldest = prev;
+                q = prev;
+            }
+            return oldest || shiftQuincena(getQuincena(formatDateISO(new Date(nowMs))), 1);
+        }
+        // Con ese ritmo, cuántas quincenas tarda y si llega a la fecha límite.
+        // Arranca en la última quincena que no se cobró: las atrasadas y la actual con lo que le toca
+        // de verdad (lo trabajado menos adelantos); las que vienen, con la quincena completa del horario.
         function estimateLoanPlan(emp, { balance, mode, modeAmount, deadline }) {
             const nowMs = Date.now();
-            let q = getQuincena(formatDateISO(new Date(nowMs)));
-            if (getPayrollPayment(emp.id, q.key)) q = shiftQuincena(q, 1);
-            const c = computeEmployeeQuincena(emp, q, nowMs);
-            const gross = c.configured ? c.grossAmount : 0;
-            const per = loanDeductionFor({ mode, modeAmount }, gross, Infinity);
-            const res = { gross, per, quincenas: 0, endDate: null, fits: null };
-            if (per > 0 && balance > 0) {
-                res.quincenas = Math.ceil(balance / per - 1e-9);
-                let e = q;
-                for (let i = 1; i < res.quincenas && i < 240; i++) e = shiftQuincena(e, 1);
-                res.endDate = getQuincenaPayDate(e);
+            const todayStr = formatDateISO(new Date(nowMs));
+            const curKey = getQuincena(todayStr).key;
+            const start = getOldestUnpaidQuincena(emp, nowMs);
+            // Quincenas sin pagar, en orden, con lo que le toca a cada una
+            const seq = [];
+            let q = start, futureCount = 0, lastFuture = null;
+            for (let g = 0; g < 240 && seq.length < 240; g++) {
+                if (!getPayrollPayment(emp.id, q.key)) {
+                    const isFuture = q.start > todayStr;
+                    let avail;
+                    if (isFuture && futureCount >= 4 && lastFuture !== null) avail = lastFuture;
+                    else {
+                        const c = computeEmployeeQuincena(emp, q, nowMs);
+                        avail = c.configured ? (isFuture ? c.grossAmount : c.amount) : 0;
+                        if (isFuture) { futureCount++; lastFuture = avail; }
+                    }
+                    const payDate = getQuincenaPayDate(q);
+                    seq.push({ q, avail, payDate: payDate < todayStr ? todayStr : payDate, pending: q.key !== curKey && q.start <= todayStr });
+                }
+                q = shiftQuincena(q, 1);
             }
+            const gross = lastFuture || 0;
+            const per = loanDeductionFor({ mode, modeAmount }, gross, Infinity);
+            const res = { gross, per, quincenas: 0, endDate: null, fits: null, start, pending: [] };
+            let left = balance;
+            for (const s of seq) {
+                if (!(left > 0)) break;
+                const d = loanDeductionFor({ mode, modeAmount }, s.avail, left);
+                if (s.pending) res.pending.push({ label: s.q.label, avail: s.avail, ded: d });
+                if (d > 0) { left = Math.round((left - d) * 100) / 100; res.quincenas++; res.endDate = s.payDate; }
+                if (!(per > 0) && !s.pending && s.q.key !== curKey) break;
+            }
+            if (left > 0) { res.quincenas = 0; res.endDate = null; }
             if (deadline && balance > 0) {
-                let n = 0, e = q;
-                for (let g = 0; g < 240 && getQuincenaPayDate(e) <= deadline; g++) { n++; e = shiftQuincena(e, 1); }
+                const inTime = seq.filter(s => s.payDate <= deadline);
+                const n = inTime.length;
                 res.availableQuincenas = n;
                 res.fits = !!res.endDate && res.endDate <= deadline;
                 if (!res.fits) {
                     res.neededPer = n > 0 ? Math.ceil(balance / n) : null;
                     res.neededLeave = res.neededPer !== null ? Math.max(0, Math.floor(gross - res.neededPer)) : null;
-                    res.impossible = res.neededPer === null || res.neededPer > gross;
+                    res.impossible = res.neededPer === null || inTime.reduce((s, x) => s + x.avail, 0) < balance;
                 }
             }
             return res;
@@ -22917,7 +22955,11 @@
         function loanEstimateHtml(est, mode, deadline) {
             const fmtD = (ds) => { const [y, m, d] = ds.split('-'); return d + '/' + m + '/' + y; };
             if (!(est.gross > 0)) return '<p class="text-orange-700">No se puede estimar: falta el precio por hora o el horario del empleado.</p>';
-            let out = '<p>Con una quincena completa (~$' + formatMoney(est.gross) + '), devuelve <strong>$' + formatMoney(est.per) + '</strong> por quincena y le quedan <strong>$' + formatMoney(Math.max(0, est.gross - est.per)) + '</strong> en mano.</p>';
+            let out = '';
+            if (est.pending && est.pending.length) {
+                out += '<p>Arranca con lo que le debés: ' + est.pending.map(p => 'quincena ' + p.label + ' (le tocan $' + formatMoney(p.avail) + ', devuelve <strong>$' + formatMoney(p.ded) + '</strong>)').join('; ') + '.</p>';
+            }
+            out += '<p>Con una quincena completa (~$' + formatMoney(est.gross) + '), devuelve <strong>$' + formatMoney(est.per) + '</strong> por quincena y le quedan <strong>$' + formatMoney(Math.max(0, est.gross - est.per)) + '</strong> en mano.</p>';
             out += est.endDate
                 ? '<p>Termina de pagar en <strong>' + est.quincenas + ' quincena' + (est.quincenas === 1 ? '' : 's') + '</strong>, con el pago del <strong>' + fmtD(est.endDate) + '</strong>.</p>'
                 : '<p class="text-orange-700">Con esa forma no devuelve nada por quincena.</p>';
@@ -30710,7 +30752,13 @@ No alcanza para todo: "Con la plata de hoy" es lo que conviene comprar primero (
                 else if (ratio < 0.7) trend = -1;
             }
             const daysOut = dem && dem.month ? dem.month.daysOut || 0 : 0;
-            return { daily, weekSold: week ? Math.max(0, week.sold) : 0, weekDaily: week ? week.demandDaily : 0, trend, stock, daysLeft, suggested, daysOut, urgent: daysLeft <= 3, byMinShelf, minShelf };
+            // Lo que vende poco tiene muchos "días que alcanza" aunque quede 1 sola: con una venta
+            // se queda sin. Por eso también cuenta cuántas unidades quedan (dic 2026, a pedido de Giuliano).
+            const lastUnit = !isWeight && soldRecently && stock <= 1;
+            const lowShelf = !isWeight && soldRecently && minShelf > 0 && stock < minShelf;
+            // Lo mínimo para no quedarse sin (llegar al mínimo en góndola, o a 2 si no hay mínimo)
+            const minBuy = lastUnit ? Math.min(suggested, Math.max(0, Math.ceil(Math.max(minShelf, 2) - Math.max(0, stock) - 1e-9))) : 0;
+            return { daily, weekSold: week ? Math.max(0, week.sold) : 0, weekDaily: week ? week.demandDaily : 0, trend, stock, daysLeft, suggested, daysOut, urgent: daysLeft <= 3 || lastUnit, lastUnit, lowShelf, minBuy, byMinShelf, minShelf };
         }
 
         // Vida útil (aprendida de compras o cargada a mano) contra lo sugerido: si se puede
@@ -30743,7 +30791,7 @@ No alcanza para todo: "Con la plata de hoy" es lo que conviene comprar primero (
             const items = rows.map((r, i) => {
                 r.unitCost = Math.max(0, parseFloat(r.product.cost) || 0);
                 return {
-                    key: i, qty: r.suggested, unitCost: r.unitCost, avgDaily: r.daily || 0, currentStock: Math.max(0, r.stock || 0),
+                    key: i, qty: r.suggested, minQty: r.minBuy || 0, unitCost: r.unitCost, avgDaily: r.daily || 0, currentStock: Math.max(0, r.stock || 0),
                     priorityRank: r.urgent ? 0 : r.daysLeft <= 5 ? 2 : 3,
                     daysUntilStockout: isFinite(r.daysLeft) ? r.daysLeft : 999,
                     unitMargin: Math.max(0, (parseFloat(r.product.salePrice) || 0) - r.unitCost)
@@ -30855,7 +30903,7 @@ No alcanza para todo: "Con la plata de hoy" es lo que conviene comprar primero (
             renderComprasBudget(applyComprasBudget(rows));
             const shown = filter ? rows.filter(r => r.supplier === filter) : rows;
             const info = document.getElementById('compras-sug-info');
-            if (info) info.textContent = `Sugerido = venta por día con stock (últimas 4 semanas, sin días cerrados) × ${getComprasTargetDays()} días × (1 + ${getRotationSettings().safetyPct}% de margen) − stock (con menos de 7 días con stock, lo vendido se reparte en 7). Nunca menos que el mínimo en góndola (${getComprasMinShelf()}). En rojo: alcanza para 3 días o menos. Pico/Prom = lo que vendió en su mejor semana y en una semana promedio (todo el historial).`;
+            if (info) info.textContent = `Sugerido = venta por día con stock (últimas 4 semanas, sin días cerrados) × ${getComprasTargetDays()} días × (1 + ${getRotationSettings().safetyPct}% de margen) − stock (con menos de 7 días con stock, lo vendido se reparte en 7). Nunca menos que el mínimo en góndola (${getComprasMinShelf()}). En rojo: alcanza para 3 días o menos, o queda 1 sola (va primero con la plata de hoy). En amarillo: alcanza para 7 días o menos, o hay menos que el mínimo en góndola. Pico/Prom = lo que vendió en su mejor semana y en una semana promedio (todo el historial).`;
             const container = document.getElementById('compras-sug-list');
             if (!container) return;
             if (shown.length === 0) {
@@ -30888,7 +30936,7 @@ No alcanza para todo: "Con la plata de hoy" es lo que conviene comprar primero (
                         const isW = r.product.saleByWeight && r.product.weightPerUnit > 0;
                         const stockShown = isW ? fmtNumber(Math.max(0, r.stock) * r.product.weightPerUnit, 0) + 'g' : comprasQtyText(Math.max(0, r.stock));
                         const boxCls = (r.stock <= 0 || r.urgent) ? 'border-red-400 bg-red-100 text-red-700'
-                            : r.daysLeft <= 7 ? 'border-yellow-400 bg-yellow-50 text-yellow-800'
+                            : (r.daysLeft <= 7 || r.lowShelf) ? 'border-yellow-400 bg-yellow-50 text-yellow-800'
                             : 'border-green-400 bg-green-50 text-green-700';
                         const outText = r.daysOut > 0
                             ? `<p class="text-[11px] text-red-600 font-medium">Sin stock ${r.daysOut} día${r.daysOut === 1 ? '' : 's'} en el último mes: la venta real puede ser mayor${r.daysOut >= STOCKOUT_SAFETY_MIN_DAYS ? ' (el sugerido ya suma el margen)' : ''}</p>` : '';
@@ -30908,6 +30956,7 @@ No alcanza para todo: "Con la plata de hoy" es lo que conviene comprar primero (
                                 <p class="text-xs text-gray-500">Venta/día con stock: <b>${comprasQtyText(Math.round(r.daily * 10) / 10)}</b> · <span class="${r.urgent ? 'text-red-600 font-bold' : ''}">Alcanza: ${comprasDaysText(r.daysLeft)} días</span></p>
                                 ${peakText}
                                 ${outText}
+                                ${r.lastUnit && r.stock > 0 ? `<p class="text-[11px] text-red-600 font-bold">⚠️ Queda ${comprasQtyText(r.stock)}: con una venta te quedás sin</p>` : ''}
                                 ${r.byMinShelf ? `<p class="text-[11px] text-indigo-700 font-medium">🧺 Para tener al menos ${r.minShelf} en góndola (aunque venda poco)</p>` : ''}
                                 ${getComprasShelfLifeNote(r.product, r.daily, Math.max(0, r.stock), r.suggested)}
                             </div>
@@ -32833,6 +32882,8 @@ No alcanza para todo: "Con la plata de hoy" es lo que conviene comprar primero (
                 qty.set(it.key, qty.get(it.key) + q);
                 left -= q * it.unitCost;
             };
+            // Primero, lo mínimo para no quedarse sin lo que está en su última unidad (minQty)
+            byUrgency.forEach(it => take(it, it.minQty || 0));
             coverDays.forEach(days => byProfit.forEach(it => take(it, Math.max(0, Math.ceil(it.avgDaily * days - it.currentStock - 1e-9)))));
             byUrgency.forEach(it => take(it, it.qty));
             const total = items.reduce((s, it) => s + it.qty * it.unitCost, 0);

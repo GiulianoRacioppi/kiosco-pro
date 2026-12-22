@@ -40135,10 +40135,11 @@ RESULTADOS:
 
         function readOrderForm() {
             const number = (document.getElementById('peya-order-number').value || '').trim();
+            const customer = (document.getElementById('peya-order-customer').value || '').trim();
             const discount = parseFloat(document.getElementById('peya-order-discount').value) || 0;
             const lines = orderLines.filter(l => l.listingId && (parseFloat(l.qty) || 0) > 0)
                 .map(l => ({ listingId: l.listingId, qty: parseFloat(l.qty), price: parseFloat(l.price) || 0 }));
-            return { number, discount, lines };
+            return { number, customer, discount, lines };
         }
 
         async function submitOrder() {
@@ -40218,6 +40219,7 @@ RESULTADOS:
                 timestamp: Date.now(),
                 peya: {
                     orderNumber: f.number,
+                    customerName: f.customer || null,
                     commissionPct: peyaCommissionPct(date, cfg.settings.commissions),
                     listings: listingsInfo,
                     shortfalls: shorts,
@@ -40453,7 +40455,10 @@ RESULTADOS:
             return `<div class="grid lg:grid-cols-2 gap-4">
                 <div class="bg-white rounded-2xl shadow-sm p-4 space-y-3">
                     <h3 class="font-bold text-gray-800">Cargar pedido de PedidosYa</h3>
-                    <input id="peya-order-number" placeholder="Número de pedido" class="border rounded-lg px-3 py-2 w-full text-lg">
+                    <div class="flex gap-2">
+                        <input id="peya-order-number" placeholder="Número de pedido" class="border rounded-lg px-3 py-2 w-1/2 text-lg">
+                        <input id="peya-order-customer" placeholder="Nombre del cliente" class="border rounded-lg px-3 py-2 w-1/2 text-lg">
+                    </div>
                     ${orderLines.map((l, i) => `<div class="flex gap-2 items-center flex-wrap">
                         <select onchange="peyaUI.orderLine(${i},'listingId',this.value)" class="border rounded-lg px-2 py-1 flex-1 min-w-[200px]">${opt(l.listingId)}</select>
                         <input type="number" min="1" step="1" value="${esc(l.qty)}" onchange="peyaUI.orderLine(${i},'qty',this.value)" class="border rounded-lg px-2 py-1 w-16" title="Cantidad">
@@ -40468,7 +40473,7 @@ RESULTADOS:
                 <div class="bg-white rounded-2xl shadow-sm p-4">
                     <h3 class="font-bold text-gray-800 mb-2">Últimos pedidos</h3>
                     ${recent.length ? recent.map(s => `<div class="border-t py-2 flex justify-between gap-2 text-sm">
-                        <div><b>#${esc(s.peya.orderNumber)}</b> · ${esc(s.date)} ${esc(s.time)}<br><span class="text-gray-500">${s.peya.listings.map(x => x.qty + ' × ' + esc(x.name)).join(', ')}</span></div>
+                        <div><b>#${esc(s.peya.orderNumber)}</b>${s.peya.customerName ? ' · ' + esc(s.peya.customerName) : ''} · ${esc(s.date)} ${esc(s.time)}<br><span class="text-gray-500">${s.peya.listings.map(x => x.qty + ' × ' + esc(x.name)).join(', ')}</span></div>
                         <div class="text-right">$${formatMoney(s.total)}<br><button onclick="peyaUI.voidOrder('${s.id}')" class="text-red-600 text-xs underline">Anular</button></div></div>`).join('') : '<p class="text-gray-400 text-sm">Todavía no hay pedidos.</p>'}
                 </div></div>`;
         }
@@ -40477,6 +40482,8 @@ RESULTADOS:
             const keepNum = num ? num.value : '';
             const disc = document.getElementById('peya-order-discount');
             const keepDisc = disc ? disc.value : '0';
+            const cust = document.getElementById('peya-order-customer');
+            const keepCust = cust ? cust.value : '';
             if (field === 'add') orderLines.push({ listingId: '', qty: 1, price: 0 });
             else if (field === 'remove') orderLines.splice(i, 1);
             else {
@@ -40486,6 +40493,7 @@ RESULTADOS:
             render();
             document.getElementById('peya-order-number').value = keepNum;
             document.getElementById('peya-order-discount').value = keepDisc;
+            document.getElementById('peya-order-customer').value = keepCust;
         }
 
         function renderMovementsBasic() {

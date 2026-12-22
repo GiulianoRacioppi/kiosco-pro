@@ -39778,6 +39778,9 @@ RESULTADOS:
             if (l.missing) return { key: 'missing', label: 'No está en el portal' };
             if (!l.linked) return { key: 'unlinked', label: 'Sin enlazar' };
             if (l.error) return { key: 'error', label: 'Error' };
+            if (l.pending && l.simulated && l.simulated.at === l.pending.at) {
+                return { key: 'simulated', label: 'Simulado: ' + (l.pending.action === 'pause' ? 'pausaría' : 'activaría') };
+            }
             if (l.pending) return { key: 'pending', label: 'Cambiando...' };
             if (l.confirmed === 'active') return { key: 'active', label: 'Activa' };
             if (l.confirmed === 'paused') {
@@ -39844,7 +39847,12 @@ RESULTADOS:
         let cfg = loadLocal();
         let listener = null;
         let tab = 'catalogo';
-        let extConnected = false;
+        let extConnected = false; // conexión directa (pruebas)
+        function extOn() {
+            const b = cfg.bridge;
+            return extConnected || !!(b && b.ext && Date.now() - (parseInt(b.lastSeen) || 0) < 90000);
+        }
+        setInterval(() => { if (currentSection === 'peya' && !editing) render(); }, 30000);
         let orderLines = [];
         let editing = null; // listing en el editor
 
@@ -39863,6 +39871,7 @@ RESULTADOS:
                 reserves: c.reserves && typeof c.reserves === 'object' ? c.reserves : {},
                 events: Array.isArray(c.events) ? c.events : [],
                 settings: Object.assign(e.settings, c.settings || {}),
+                bridge: c.bridge && typeof c.bridge === 'object' ? c.bridge : null,
                 updatedAt: parseInt(c.updatedAt) || 0
             };
         }
@@ -40322,7 +40331,7 @@ RESULTADOS:
         const BADGE = {
             active: 'bg-green-100 text-green-700', 'paused-auto': 'bg-orange-100 text-orange-700', 'paused-manual': 'bg-gray-200 text-gray-700',
             'paused-other': 'bg-gray-200 text-gray-700', pending: 'bg-blue-100 text-blue-700', error: 'bg-red-100 text-red-700',
-            unlinked: 'bg-yellow-100 text-yellow-800', missing: 'bg-red-50 text-red-500', unknown: 'bg-gray-100 text-gray-500'
+            unlinked: 'bg-yellow-100 text-yellow-800', simulated: 'bg-indigo-100 text-indigo-700', missing: 'bg-red-50 text-red-500', unknown: 'bg-gray-100 text-gray-500'
         };
 
         function render() {
@@ -40332,8 +40341,8 @@ RESULTADOS:
             const tabs = [['catalogo', 'Catálogo'], ['pedido', 'Cargar pedido'], ['metricas', 'Métricas'], ['movimientos', 'Movimientos']];
             root.innerHTML = `
                 <div class="bg-white rounded-2xl shadow-sm p-4 flex flex-wrap items-center gap-3">
-                    <span class="px-3 py-1 rounded-full text-sm font-bold ${extConnected ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}">
-                        ${extConnected ? '● Extensión conectada' : '○ Extensión desconectada'}</span>
+                    <span class="px-3 py-1 rounded-full text-sm font-bold ${extOn() ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}">
+                        ${extOn() ? '● Extensión conectada' : '○ Extensión desconectada'}</span>
                     <button onclick="peyaUI.setAuto(${!s.auto})" class="px-3 py-1 rounded-full text-sm font-bold ${s.auto ? 'bg-purple-600 text-white' : 'bg-gray-200 text-gray-700'}">
                         Automático: ${s.auto ? 'PRENDIDO' : 'APAGADO'}</button>
                     <button onclick="peyaUI.setMode('${s.mode === 'real' ? 'simulacion' : 'real'}')" class="px-3 py-1 rounded-full text-sm font-bold ${s.mode === 'real' ? 'bg-red-600 text-white' : 'bg-yellow-100 text-yellow-800'}">
@@ -40387,8 +40396,8 @@ RESULTADOS:
                 </div>`).join('');
             return `<div class="space-y-4">
                 <div class="bg-white rounded-2xl shadow-sm p-4 flex flex-wrap gap-2 items-center">
-                    <button onclick="peyaUI.fetchPortal()" class="px-4 py-2 rounded-xl bg-[#fa0050] text-white font-semibold ${extConnected ? '' : 'opacity-50'}">Traer productos de PedidosYa</button>
-                    <span class="text-xs text-gray-500">${extConnected ? 'La extensión recorre el portal solo leyendo.' : 'Necesita la extensión (etapa 3).'}</span>
+                    <button onclick="peyaUI.fetchPortal()" class="px-4 py-2 rounded-xl bg-[#fa0050] text-white font-semibold ${extOn() ? '' : 'opacity-50'}">Traer productos de PedidosYa</button>
+                    <span class="text-xs text-gray-500">${extOn() ? 'La extensión recorre el portal solo leyendo.' : 'Abrí la página puente en Chrome, junto al portal.'}</span>
                     <details class="ml-auto text-sm"><summary class="cursor-pointer text-gray-500">Agregar a mano (provisorio)</summary>
                         <div class="flex flex-wrap gap-2 mt-2">
                             <input id="peya-new-cat" placeholder="Categoría exacta" class="border rounded-lg px-2 py-1">
@@ -40517,8 +40526,10 @@ RESULTADOS:
             editAuto(v) { editing.auto = !!v; },
             addManual, submitOrder, voidOrder, orderLine,
             fetchPortal() {
-                if (!extConnected) { showNotification('La extensión no está conectada', 'warning'); return; }
-                window.dispatchEvent(new CustomEvent('peya-fetch-request'));
+                if (!extOn()) { showNotification('La extensión no está conectada (abrí la página puente en Chrome con el portal)', 'warning', 7000); return; }
+                // La página puente escucha este pedido y le dice a la extensión que lea el portal
+                cloudUpdate({ bridgeRequest: { type: 'fetch', at: Date.now() } });
+                showNotification('Pedido enviado: la extensión va a recorrer el portal (solo lectura)', 'info', 5000);
             },
             render
         };

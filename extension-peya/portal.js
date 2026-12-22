@@ -1,0 +1,243 @@
+// Corre dentro del portal de PedidosYa (portal-app.pedidosya.com).
+// ETAPA 3: SOLO LECTURA. Abre categorías para poder ver sus productos (el
+// portal solo carga la categoría abierta) y lee nombre, precio y si el
+// interruptor está prendido. NUNCA hace clic en un interruptor, precio,
+// promoción, pedido, estado del local ni ningún otro botón.
+// No llama a servidores ni lee cookies o tokens: solo mira la página.
+(function () {
+  if (window.__peyaPortalLoaded) return;
+  window.__peyaPortalLoaded = true;
+
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  // Comparación exacta: respeta acentos ("Panaderia" ≠ "Panadería"); solo unifica espacios.
+  const clean = s => String(s == null ? '' : s).normalize('NFC').replace(/\s+/g, ' ').trim();
+  // Saca contadores tipo "Bebidas (12)" o "Bebidas 12 productos"
+  const catLabel = s => clean(s).replace(/\s*\(\d+\)\s*$/, '').replace(/\s+\d+\s+productos?$/i, '').trim();
+
+  // Palabras de botones que nunca se tocan, aunque parezcan una categoría
+  const FORBIDDEN = /eliminar|borrar|editar|precio|crear promo|nueva promo|descuento|cerrar|abrir local|pausar local|pedido|guardar|confirmar|cancelar|agregar|crear|nuevo|nueva|duplicar|importar|exportar|salir|cerrar sesi/i;
+  const PRICE = /\$\s?\d[\d.]*(,\d+)?/;
+  const STATE_WORDS = /^(disponible|no disponible|agotado|sin stock|activo|inactivo|pausado|visible|oculto)$/i;
+
+  // Un link que lleva a otra página del portal (Promociones, Pedidos, etc.) nunca es una categoría
+  function leavesPage(el) {
+    const a = el.matches('a[href]') ? el : el.querySelector('a[href]');
+    if (!a) return false;
+    const href = a.getAttribute('href') || '';
+    if (!href || href.startsWith('#') || /^javascript:/i.test(href)) return false;
+    try { return new URL(href, location.href).pathname !== location.pathname; } catch (_) { return true; }
+  }
+
+  function visible(el) {
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 && r.height === 0) return false;
+    const cs = getComputedStyle(el);
+    return cs.visibility !== 'hidden' && cs.display !== 'none';
+  }
+
+  // ---------- Productos ----------
+  function productItems(root) {
+    return Array.from((root || document).querySelectorAll('li')).filter(li => {
+      const boxes = li.querySelectorAll('input[type=checkbox]');
+      if (boxes.length !== 1) return false;
+      // li "hoja": que no contenga otros li con interruptor (evita listas anidadas)
+      return !Array.from(li.querySelectorAll('li')).some(x => x.querySelector('input[type=checkbox]'));
+    });
+  }
+
+  function productInfo(li) {
+    const box = li.querySelector('input[type=checkbox]');
+    const c = li.cloneNode(true);
+    c.querySelectorAll('input, svg, img, button, [role=switch], [aria-hidden=true]').forEach(n => n.remove());
+    const lines = (c.innerText || c.textContent || '').split(/\n+/).map(clean).filter(Boolean);
+    let price = null;
+    const priceLine = lines.find(l => PRICE.test(l));
+    if (priceLine) {
+      const m = priceLine.match(PRICE)[0].replace(/[$\s.]/g, '').replace(',', '.');
+      price = parseFloat(m) || null;
+    }
+    // Nombre: el elemento con clase "name"/"title" si existe; si no, la primera línea que no es precio ni estado
+    let name = '';
+    const named = li.querySelector('[class*="name" i], [class*="title" i], [data-testid*="name" i]');
+    if (named && !named.querySelector('input')) name = clean(named.innerText || named.textContent);
+    if (!name || PRICE.test(name)) name = lines.find(l => !PRICE.test(l) && !STATE_WORDS.test(l)) || '';
+    return { li, box, name, price, active: !!box.checked };
+  }
+
+  // ---------- Categorías (dos diseños) ----------
+  // Ancha: lista lateral de categorías; angosta: acordeón con encabezados desplegables.
+  function categoryCandidates() {
+    const prodLis = new Set(productItems());
+    const insideProduct = el => Array.from(prodLis).some(li => li.contains(el));
+    const ok = el => visible(el) && !insideProduct(el) && !el.querySelector('input') && !leavesPage(el) && !el.closest('header, nav') &&
+      clean(el.innerText).length > 0 && clean(el.innerText).length < 60 && !FORBIDDEN.test(clean(el.innerText));
+
+    // Acordeón: encabezados con aria-expanded
+    const acc = Array.from(document.querySelectorAll('[aria-expanded]')).filter(el =>
+      ok(el) && !el.closest('nav[aria-label], header') && !/menu|men[uú] principal|usuario|perfil|notific/i.test(el.getAttribute('aria-label') || ''));
+    // Lateral: pestañas o ítems de una lista de categorías
+    const side = Array.from(document.querySelectorAll('[role=tab], aside li, aside button, aside a, [class*="categor" i] li, [class*="categor" i] button, [class*="sidebar" i] li'))
+      .filter(ok);
+
+    const layout = side.length >= 2 && (!acc.length || window.innerWidth >= 900) ? 'lateral' : acc.length ? 'acordeon' : 'ninguno';
+    let list = layout === 'lateral' ? side : layout === 'acordeon' ? acc : [];
+    // Quedarse con el elemento más externo de cada nombre y sin repetidos
+    const seen = new Set();
+    list = list.filter(el => !list.some(o => o !== el && o.contains(el)))
+      .filter(el => { const k = catLabel(el.innerText); if (seen.has(k)) return false; seen.add(k); return true; });
+    return { layout, list };
+  }
+
+  function productsSignature() {
+    return productItems().filter(visible).map(li => productInfo(li).name).join('|');
+  }
+
+  async function waitChange(before, ms = 8000) {
+    const t0 = Date.now();
+    while (Date.now() - t0 < ms) {
+      await sleep(300);
+      const now = productsSignature();
+      if (now && now !== before) { await sleep(500); return true; }
+    }
+    return false;
+  }
+
+  // El elemento a cliquear: si el renglón tiene un botón o link adentro, ese (el clic no baja a los hijos)
+  function clickTarget(el) {
+    const inner = el.matches('button, a, [role=tab], [role=button]') ? null : el.querySelector('button, a, [role=tab], [role=button]');
+    return inner && !FORBIDDEN.test(clean(inner.innerText)) ? inner : el;
+  }
+
+  function isSelected(el) {
+    const t = clickTarget(el);
+    if (t !== el && isSelectedOne(t)) return true;
+    return isSelectedOne(el);
+  }
+  function isSelectedOne(el) {
+    return el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-expanded') === 'true' ||
+      el.getAttribute('aria-current') === 'true' || /\b(active|selected|is-active|current)\b/i.test(el.className || '');
+  }
+
+  // Abre una categoría (clic en su nombre: no es un interruptor). Devuelve los productos visibles que le pertenecen.
+  async function openCategory(cat, layout) {
+    const before = productsSignature();
+    if (!isSelected(cat.el)) {
+      const target = clickTarget(cat.el);
+      target.scrollIntoView({ block: 'center' });
+      target.click();
+      await waitChange(before);
+    }
+    await sleep(400);
+    let items = productItems().filter(visible);
+    if (layout === 'acordeon') {
+      // En el acordeón, solo los productos debajo de este encabezado
+      const region = regionOf(cat.el);
+      if (region) items = items.filter(li => region.contains(li));
+    }
+    return items.map(productInfo);
+  }
+
+  function regionOf(header) {
+    const id = header.getAttribute('aria-controls');
+    if (id && document.getElementById(id)) return document.getElementById(id);
+    let n = header;
+    for (let i = 0; i < 4 && n; i++) {
+      if (n.nextElementSibling && productItems(n.nextElementSibling).length) return n.nextElementSibling;
+      n = n.parentElement;
+    }
+    return null;
+  }
+
+  function sessionProblem() {
+    if (/login|signin|auth/i.test(location.pathname + location.hash) || document.querySelector('input[type=password]')) return 'La sesión del portal está cerrada: iniciá sesión de nuevo.';
+    if (!/menu-management/.test(location.href)) return 'El portal no está en la página de Menú (menu-management-v2).';
+    const dlg = Array.from(document.querySelectorAll('[role=dialog], [role=alertdialog], dialog[open]')).find(visible);
+    if (dlg) return 'Hay una ventana abierta en el portal ("' + clean(dlg.innerText).slice(0, 60) + '"): cerrala a mano.';
+    return null;
+  }
+
+  // ---------- Lectura completa ----------
+  async function readAll() {
+    const prob = sessionProblem();
+    if (prob) return { ok: false, error: prob };
+    const { layout, list } = categoryCandidates();
+    if (!list.length) return { ok: false, error: 'No encontré la lista de categorías. Usá "Diagnóstico" y mandáselo a Claude.' };
+    const cats = list.map(el => ({ el, name: catLabel(el.innerText) }));
+    const items = [];
+    const warnings = [];
+    let partial = false;
+    for (const cat of cats) {
+      const p2 = sessionProblem();
+      if (p2) return { ok: false, error: p2 };
+      const prods = await openCategory(cat, layout);
+      if (!prods.length) { warnings.push('"' + cat.name + '" sin productos o no se abrió'); partial = true; continue; }
+      const names = new Set();
+      for (const p of prods) {
+        if (!p.name) { warnings.push('Un producto sin nombre en "' + cat.name + '"'); partial = true; continue; }
+        if (names.has(p.name)) { warnings.push('"' + p.name + '" aparece dos veces en "' + cat.name + '"'); continue; }
+        names.add(p.name);
+        items.push({ category: cat.name, name: p.name, price: p.price, active: p.active });
+      }
+    }
+    return { ok: true, items, warnings, partial, layout };
+  }
+
+  // ---------- Buscar un producto exacto (para simular o, en la etapa 4, cambiar) ----------
+  async function locate(category, name) {
+    const prob = sessionProblem();
+    if (prob) return { ok: false, error: prob };
+    const { layout, list } = categoryCandidates();
+    const matches = list.filter(el => catLabel(el.innerText) === clean(category));
+    if (!matches.length) return { ok: false, error: 'No encontré la categoría exacta "' + category + '" en el portal' };
+    if (matches.length > 1) return { ok: false, error: 'Hay más de una categoría "' + category + '"' };
+    const prods = await openCategory({ el: matches[0], name: category }, layout);
+    const found = prods.filter(p => p.name === clean(name));
+    if (!found.length) return { ok: false, error: 'No encontré "' + name + '" dentro de "' + category + '"' };
+    if (found.length > 1) return { ok: false, error: '"' + name + '" aparece más de una vez en "' + category + '"' };
+    return { ok: true, active: found[0].active, layout };
+  }
+
+  // ---------- Diagnóstico: estructura de la página, sin datos de clientes ----------
+  function diag() {
+    const out = [];
+    out.push('URL: ' + location.origin + location.pathname);
+    out.push('Ventana: ' + window.innerWidth + 'x' + window.innerHeight);
+    const { layout, list } = categoryCandidates();
+    out.push('Diseño detectado: ' + layout + ' · categorías: ' + list.map(el => catLabel(el.innerText)).join(' | '));
+    const prods = productItems();
+    out.push('Productos con interruptor visibles: ' + prods.filter(visible).length + ' (total ' + prods.length + ')');
+    prods.slice(0, 8).forEach(li => { const p = productInfo(li); out.push('  · ' + JSON.stringify({ name: p.name, price: p.price, active: p.active })); });
+    out.push('--- Estructura (resumida) ---');
+    let count = 0;
+    (function walk(el, depth) {
+      if (count > 900 || depth > 22) return;
+      if (!(el instanceof Element) || /^(SCRIPT|STYLE|SVG|PATH|NOSCRIPT|META|LINK)$/i.test(el.tagName)) return;
+      if (!visible(el) && el !== document.body) return;
+      count++;
+      const attrs = [];
+      if (el.id) attrs.push('#' + el.id.slice(0, 30));
+      if (typeof el.className === 'string' && el.className) attrs.push('.' + el.className.trim().split(/\s+/).slice(0, 3).join('.').slice(0, 60));
+      ['role', 'aria-expanded', 'aria-selected', 'aria-controls', 'data-testid', 'type'].forEach(a => { if (el.hasAttribute(a)) attrs.push(a + '=' + String(el.getAttribute(a)).slice(0, 30)); });
+      if (el.matches('input[type=checkbox]')) attrs.push(el.checked ? 'CHECKED' : 'unchecked');
+      const own = Array.from(el.childNodes).filter(n => n.nodeType === 3).map(n => clean(n.textContent)).join(' ').slice(0, 40);
+      out.push('  '.repeat(Math.min(depth, 12)) + el.tagName.toLowerCase() + (attrs.length ? ' ' + attrs.join(' ') : '') + (own ? ' "' + own + '"' : ''));
+      Array.from(el.children).forEach(c => walk(c, depth + 1));
+    })(document.body, 0);
+    // Por las dudas: sacar teléfonos y mails si apareciera alguno
+    return out.join('\n').replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, '[mail]').replace(/\+?\d[\d\s-]{8,}\d/g, '[número]');
+  }
+
+  let busy = false;
+  chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
+    if (msg.type === 'diag') { reply({ text: diag() }); return; }
+    if (busy) { reply({ ok: false, error: 'El portal está ocupado con otra lectura' }); return; }
+    busy = true;
+    const job = msg.type === 'readAll' ? readAll() : msg.type === 'locate' ? locate(msg.category, msg.name) : Promise.resolve({ ok: false, error: 'orden desconocida' });
+    job.then(r => reply(r), e => reply({ ok: false, error: 'Error leyendo el portal: ' + (e && e.message) })).finally(() => { busy = false; });
+    return true; // respuesta asíncrona
+  });
+
+  // Para pruebas locales
+  window.__peyaPortal = { readAll, locate, diag, categoryCandidates };
+})();

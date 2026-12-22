@@ -5,7 +5,7 @@ const path = require('path');
 const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
 const m = html.match(/\/\/ PEYA-CORE-START[\s\S]*?\/\/ PEYA-CORE-END/);
 if (!m) { console.error('No se encontró PEYA-CORE en index.html'); process.exit(1); }
-const core = new Function(m[0] + '\nreturn { peyaListingId, peyaEvaluate, peyaPlan, peyaStatus, peyaOrderNeeds, peyaShortfalls, peyaCommissionPct, peyaAllocate };')();
+const core = new Function(m[0] + '\nreturn { peyaListingId, peyaEvaluate, peyaPlan, peyaStatus, peyaOrderNeeds, peyaShortfalls, peyaCommissionPct, peyaAllocate, peyaExpandRecipe, peyaLineRecipe, peyaCanMake, peyaSuggestPrice, peyaNet, peyaPromoOff, peyaPromoActive };')();
 
 let fails = 0;
 function check(name, cond, extra) {
@@ -157,6 +157,38 @@ check('"3 medialunas" en Promos y en Panadería son distintas', TRES !== TRESP);
   check('extra) pancho doble sin pan: pausa', core.peyaEvaluate(P, p => ({ SALCH: 10, PAN2: 0 })[p], {}).ok === false);
 }
 // 10) Anular: se prueba dentro de la app (devuelve stock y sale de métricas)
+
+
+// --- Preparaciones, opciones, promos y precio (dic 2026) ---
+{
+  const prods = {
+    PAN: { id: 'PAN' }, SALCH: { id: 'SALCH' }, QUESO: { id: 'QUESO' },
+    PANCHO: { id: 'PANCHO', isComposite: true, components: [{ productId: 'PAN', quantity: 1 }, { productId: 'SALCH', quantity: 1 }] },
+    DOBLE: { id: 'DOBLE', isComposite: true, components: [{ productId: 'PAN', quantity: 1 }, { productId: 'SALCH', quantity: 2 }] }
+  };
+  const get = id => prods[id] || null;
+  const exp = r => core.peyaExpandRecipe(r, get);
+  const e1 = exp([{ productId: 'DOBLE', qty: 2 }, { productId: 'PANCHO', qty: 1 }]);
+  const q = Object.fromEntries(e1.map(r => [r.productId, r.qty]));
+  check('preparaciones se abren en ingredientes', q.PAN === 3 && q.SALCH === 5, e1);
+  const stock = { PAN: 10, SALCH: 9, QUESO: 2 };
+  const so = id => stock[id] || 0;
+  check('se pueden hacer: limita la salchicha con reserva', core.peyaCanMake(exp([{ productId: 'DOBLE', qty: 1 }]), so, { SALCH: 1 }) === 4);
+  const L = { linked: true, recipe: [{ productId: 'DOBLE', qty: 1 }], options: [{ id: 'O1', name: 'Con queso', extra: 500, recipe: [{ productId: 'QUESO', qty: 1 }] }] };
+  const lr = Object.fromEntries(core.peyaLineRecipe(L, ['O1'], exp).map(r => [r.productId, r.qty]));
+  check('opción suma su receta', lr.QUESO === 1 && lr.SALCH === 2 && lr.PAN === 1, lr);
+  const needs = core.peyaOrderNeeds([{ listingId: 'X', qty: 3, options: ['O1'] }], { X: L }, exp);
+  check('pedido con opción: 3 quesos y 6 salchichas', needs.QUESO === 3 && needs.SALCH === 6, needs);
+  check('evaluar con preparación pausa si falta salchicha', core.peyaEvaluate(L, id => (id === 'SALCH' ? 1 : 10), {}, exp).ok === false);
+  // 23% + IVA 21% = 27,83%: 3000 / 0,7217 = 4156,85 -> 4200
+  check('precio sugerido con comisión e IVA, redondeado a 100', core.peyaSuggestPrice(3000, 23, 21, 0, 100) === 4200, core.peyaSuggestPrice(3000, 23, 21, 0, 100));
+  check('sin IVA y con 10% extra', core.peyaSuggestPrice(1000, 10, 0, 10, 1) === 1223, core.peyaSuggestPrice(1000, 10, 0, 10, 1));
+  const n = core.peyaNet(4200, 23, 21, null, 1000);
+  check('te queda con el sugerido >= precio del local', n.net >= 3000 && n.net < 3100, n);
+  const n2 = core.peyaNet(1000, 10, 0, { type: '2x1', share: 50 }, 0);
+  check('2x1 con la mitad a tu cargo', n2.off === 500 && n2.myPromo === 250 && n2.commission === 50 && n2.net === 700, n2);
+  check('promo con fechas', core.peyaPromoActive({ type: 'pct', value: 10, from: '2026-12-01', to: '2026-12-31' }, '2026-12-22') && !core.peyaPromoActive({ type: 'pct', value: 10, to: '2026-12-01' }, '2026-12-22'));
+}
 
 console.log(fails ? '\n' + fails + ' prueba(s) FALLARON' : '\nTodas las pruebas OK');
 process.exit(fails ? 1 : 0);

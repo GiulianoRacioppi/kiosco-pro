@@ -1,8 +1,7 @@
 // Corre dentro del portal de PedidosYa (portal-app.pedidosya.com).
-// ETAPA 3: SOLO LECTURA. Abre categorías para poder ver sus productos (el
-// portal solo carga la categoría abierta) y lee nombre, precio y si el
-// interruptor está prendido. NUNCA hace clic en un interruptor, precio,
-// promoción, pedido, estado del local ni ningún otro botón.
+// Lee el menú (abre categorías para ver sus productos), pausa/activa con el interruptor
+// y, desde la 0.6, cambia el PRECIO de un producto (un campo y un "Guardar", con controles
+// estrictos). NUNCA toca promociones, pedidos, el estado del local ni ningún otro botón.
 // No llama a servidores ni lee cookies o tokens: solo mira la página.
 (function () {
   if (window.__peyaPortalLoaded) return;
@@ -258,7 +257,7 @@
     const found = prods.filter(p => p.name === clean(name));
     if (!found.length) return { ok: false, error: 'No encontré "' + name + '" dentro de "' + category + '"' };
     if (found.length > 1) return { ok: false, error: '"' + name + '" aparece más de una vez en "' + category + '"' };
-    return { ok: true, active: found[0].active, layout, _item: found[0] };
+    return { ok: true, active: found[0].active, price: found[0].price, layout, _item: found[0] };
   }
 
   // ---------- ETAPA 4: cambiar UN producto (solo el interruptor y su ventana) ----------
@@ -349,6 +348,123 @@
     return { ok: true, clicked: true };
   }
 
+  // ---------- PRECIOS: editar el precio de UN producto ----------
+  // Cómo: abre la edición del producto (clic en su nombre o en su precio), busca UN solo campo
+  // cuyo valor sea el precio actual, escribe el nuevo y toca UN solo botón "Guardar".
+  // Si algo no coincide exacto, cancela sin guardar y avisa (con lo que vio, para ajustarlo).
+  const num = v => { const t = String(v == null ? '' : v).replace(/[^\d.,]/g, ''); if (!t) return NaN; if (/,\d{1,2}$/.test(t)) return parseFloat(t.replace(/\./g, '').replace(',', '.')); if (/^\d{1,3}(\.\d{3})+$/.test(t)) return parseFloat(t.replace(/\./g, '')); return parseFloat(t.replace(/,/g, '')); };
+  function priceInputs(root, current) {
+    return deepAll('input', root).filter(i => visible(i) && !/^(checkbox|radio|hidden|file|button|submit)$/i.test(i.type || '') && !i.disabled && !i.readOnly &&
+      Math.abs(num(i.value) - current) < 0.5);
+  }
+  const SAVE = /^(guardar|guardar cambios|actualizar|confirmar|aplicar)$/i;
+  function saveButtons(root) {
+    return innermost(deepAll('button, [role=button]', root).filter(b => visible(b) && SAVE.test(clean(textLines(b, true).join(' ')))));
+  }
+  function setNativeValue(input, value) {
+    const proto = Object.getPrototypeOf(input);
+    const desc = Object.getOwnPropertyDescriptor(proto, 'value') || Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+    input.focus();
+    desc.set.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+  // Abre la edición del producto. Devuelve { root, url0 } (root = ventana/panel o la página si cambió la dirección)
+  async function openEditorFor(it) {
+    const url0 = location.href;
+    const named = it.li.querySelector('[class*="name" i], [class*="title" i], [data-testid*="name" i]');
+    const priceEl = deepAll('p, span, div', it.li).filter(e => visible(e) && PRICE.test(clean(e.textContent)) && clean(e.textContent).length < 25)[0];
+    const editBtn = innermost(deepAll('button, a, [role=button]', it.li).filter(b => visible(b) && /editar|edit/i.test((b.getAttribute('aria-label') || '') + ' ' + clean(b.innerText))))[0];
+    const tries = [priceEl, editBtn, named].filter(Boolean);
+    for (const t of tries) {
+      const before = dialogs().length;
+      t.scrollIntoView({ block: 'center' });
+      await sleep(200);
+      t.click();
+      const got = await waitFor(() => (dialogs().length > before ? dialogs()[0] : null) || (location.href !== url0 ? document.body : null) ||
+        (priceInputs(it.li, it.price).length ? it.li : null), 6000);
+      if (got) return { root: got, url0 };
+    }
+    return { root: null, url0 };
+  }
+  async function closeEditor(root, url0) {
+    if (root && root !== document.body && root.isConnected && dialogs().includes(root)) await cancelDialog(root);
+    if (root && root.isConnected && dialogs().includes(root)) { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await sleep(600); }
+    if (location.href !== url0) { history.back(); await sleep(1500); }
+  }
+  function shortStructure(root) {
+    const out = [];
+    let n = 0;
+    (function walk(el, d) {
+      if (n > 250 || d > 25 || !(el instanceof Element) || /^(SCRIPT|STYLE|SVG|PATH)$/i.test(el.tagName) || !visible(el)) return;
+      n++;
+      const a = [];
+      if (typeof el.className === 'string' && el.className) a.push('.' + el.className.trim().split(/\s+/).slice(0, 2).join('.').slice(0, 40));
+      ['role', 'type', 'name', 'data-testid', 'aria-label', 'placeholder'].forEach(k => { if (el.hasAttribute(k)) a.push(k + '=' + String(el.getAttribute(k)).slice(0, 30)); });
+      if (el.tagName === 'INPUT') a.push('value=' + String(el.value).slice(0, 20));
+      const own = Array.from(el.childNodes).filter(x => x.nodeType === 3).map(x => clean(x.textContent)).join(' ').slice(0, 40);
+      out.push('  '.repeat(Math.min(d, 10)) + el.tagName.toLowerCase() + (a.length ? ' ' + a.join(' ') : '') + (own ? ' "' + own + '"' : ''));
+      if (el.shadowRoot) Array.from(el.shadowRoot.children).forEach(c => walk(c, d + 1));
+      Array.from(el.children).forEach(c => walk(c, d + 1));
+    })(root, 0);
+    return out.join('\n');
+  }
+
+  async function setPrice(category, name, price) {
+    if (dialogs().length) return { ok: false, error: 'Hay una ventana abierta en el portal: cerrala a mano antes.' };
+    const r = await locate(category, name);
+    if (!r.ok) return r;
+    const it = r._item;
+    if (it.price == null) return { ok: false, error: 'No pude leer el precio actual de "' + name + '" en la lista' };
+    if (Math.abs(it.price - price) < 0.5) return { ok: true, already: true };
+    const { root, url0 } = await openEditorFor(it);
+    if (!root) return { ok: false, error: 'No se abrió la edición de "' + name + '" (probé con el precio, un botón Editar y el nombre). Usá "Diagnóstico de precio" y mandáselo a Claude.' };
+    await sleep(800);
+    const fail = async (msg) => { const st = shortStructure(root); await closeEditor(root, url0); return { ok: false, error: msg + ' No guardé nada.', structure: st }; };
+    // Si se abrió una página o ventana, tiene que mostrar el nombre del producto
+    if (root !== it.li && !clean(textLines(root, true).join(' ')).includes(clean(name)) && !Array.from(deepAll('input', root)).some(i => clean(i.value) === clean(name))) {
+      return fail('La edición que se abrió no muestra "' + name + '".');
+    }
+    const inputs = priceInputs(root, it.price);
+    if (inputs.length !== 1) return fail(inputs.length ? 'Hay ' + inputs.length + ' campos con el precio actual ($' + it.price + '): no sé cuál es.' : 'No encontré un campo con el precio actual ($' + it.price + ').');
+    const input = inputs[0];
+    const usesComma = /,/.test(input.value);
+    setNativeValue(input, usesComma ? String(price).replace('.', ',') : String(price));
+    await sleep(500);
+    if (Math.abs(num(input.value) - price) >= 0.5) return fail('El campo no tomó el precio nuevo (quedó "' + input.value + '").');
+    input.dispatchEvent(new Event('blur', { bubbles: true }));
+    await sleep(400);
+    const saves = saveButtons(root === it.li ? it.li : root);
+    if (saves.length !== 1) return fail(saves.length ? 'Hay ' + saves.length + ' botones para guardar: no sé cuál tocar.' : 'No encontré el botón Guardar.');
+    const btn = saves[0];
+    if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return fail('El botón Guardar está deshabilitado.');
+    btn.click();                                  // ÚNICO clic de guardado
+    await sleep(2500);
+    const still = dialogs().filter(d => d === root);
+    if (still.length && saveButtons(root).length) return { ok: false, error: 'Toqué Guardar pero la ventana sigue abierta: revisá el portal.' };
+    if (location.href !== url0) { history.back(); await sleep(1500); }
+    return { ok: true, clicked: true };
+  }
+
+  // Abre la edición, copia su estructura (sin guardar) y la cierra
+  async function priceDiag(category, name) {
+    if (dialogs().length) return { ok: false, error: 'Hay una ventana abierta en el portal: cerrala a mano antes.' };
+    const r = await locate(category, name);
+    if (!r.ok) return r;
+    const it = r._item;
+    const lines = ['Diagnóstico de precio · "' + name + '" en "' + category + '" · precio en la lista: ' + it.price, '--- Renglón del producto ---', shortStructure(it.li)];
+    const { root, url0 } = await openEditorFor(it);
+    if (!root) lines.push('--- No se abrió ninguna edición (probé precio, botón Editar y nombre) ---');
+    else {
+      await sleep(800);
+      lines.push('--- Se abrió: ' + (root === document.body ? 'otra página ' + location.pathname : root === it.li ? 'edición en el mismo renglón' : 'una ventana/panel') + ' ---');
+      lines.push('Campos con el precio actual: ' + priceInputs(root, it.price).length + ' · botones de guardar: ' + saveButtons(root).length);
+      lines.push(shortStructure(root));
+      await closeEditor(root, url0);
+    }
+    return { ok: true, text: lines.join('\n').replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, '[mail]') };
+  }
+
   // ---------- Diagnóstico: estructura de la página, sin datos de clientes ----------
   function diag() {
     const out = [];
@@ -391,11 +507,15 @@
     if (msg.type === 'diag') { reply({ text: diag() }); return; }
     if (busy) { reply({ ok: false, error: 'El portal está ocupado con otra tarea' }); return; }
     busy = true;
-    const job = msg.type === 'readAll' ? readAll() : msg.type === 'locate' ? locate(msg.category, msg.name).then(x => { delete x._item; return x; }) : msg.type === 'apply' ? apply(msg.category, msg.name, msg.action) : Promise.resolve({ ok: false, error: 'orden desconocida' });
+    const job = msg.type === 'readAll' ? readAll() : msg.type === 'locate' ? locate(msg.category, msg.name).then(x => { delete x._item; return x; })
+      : msg.type === 'apply' ? apply(msg.category, msg.name, msg.action)
+      : msg.type === 'setPrice' ? setPrice(msg.category, msg.name, msg.price).then(x => { if (x && x.structure) { x.error += ' (Lo que vi: usá "Diagnóstico de precio" en la página puente.)'; delete x.structure; } delete x._item; return x; })
+      : msg.type === 'priceDiag' ? priceDiag(msg.category, msg.name).then(x => { delete x._item; return x; })
+      : Promise.resolve({ ok: false, error: 'orden desconocida' });
     job.then(r => reply(r), e => reply({ ok: false, error: 'Error leyendo el portal: ' + (e && e.message) })).finally(() => { busy = false; });
     return true; // respuesta asíncrona
   });
 
   // Para pruebas locales
-  window.__peyaPortal = { readAll, locate, diag, categoryCandidates, apply };
+  window.__peyaPortal = { readAll, locate, diag, categoryCandidates, apply, setPrice, priceDiag };
 })();

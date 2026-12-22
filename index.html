@@ -39735,12 +39735,13 @@ RESULTADOS:
 
         // ¿Alcanza el stock para tener la publicación activa?
         // Regla: para TODOS los artículos de la receta, stock >= consume + reserva.
-        function peyaEvaluate(listing, stockOf, reserves) {
+        // expand (opcional): pasa preparaciones a sus ingredientes (peyaExpandRecipe); las reservas son por ingrediente.
+        function peyaEvaluate(listing, stockOf, reserves, expand) {
             if (!listing || !listing.linked || !Array.isArray(listing.recipe) || listing.recipe.length === 0) {
                 return { linked: false, ok: false, missing: [] };
             }
             const missing = [];
-            for (const line of listing.recipe) {
+            for (const line of (expand ? expand(listing.recipe) : listing.recipe)) {
                 const need = (parseFloat(line.qty) || 0) + (parseFloat((reserves || {})[line.productId]) || 0);
                 const have = stockOf(line.productId);
                 if (!(have >= need)) missing.push({ productId: line.productId, have, need });
@@ -39754,7 +39755,7 @@ RESULTADOS:
         //  - Algo pausado por fuera (pausedBy vacío y confirmado pausado) no se toca.
         //  - Sin enlazar, sin control automático o con un cambio en curso: no se toca.
         //  - Orden: primero lo pedido a mano, después pausas, después activaciones.
-        function peyaPlan(config, stockOf) {
+        function peyaPlan(config, stockOf, expand) {
             const out = [];
             const listings = Object.values((config && config.listings) || {});
             const reserves = (config && config.reserves) || {};
@@ -39765,7 +39766,7 @@ RESULTADOS:
                 }
                 if (!config.settings || !config.settings.auto) continue;
                 if (!l.linked || l.auto === false || l.missing) continue;
-                const ev = peyaEvaluate(l, stockOf, reserves);
+                const ev = peyaEvaluate(l, stockOf, reserves, expand);
                 if (!ev.ok && l.confirmed === 'active') out.push({ listingId: l.id, action: 'pause', by: 'auto' });
                 else if (ev.ok && l.confirmed === 'paused' && l.pausedBy === 'auto') out.push({ listingId: l.id, action: 'activate', by: 'auto' });
             }
@@ -39792,16 +39793,106 @@ RESULTADOS:
         }
 
         // Unidades de cada artículo que consume un pedido
-        function peyaOrderNeeds(lines, listings) {
+        // ln.options: ids de opciones/agregados elegidos (cada uno suma su receta por unidad)
+        function peyaOrderNeeds(lines, listings, expand) {
             const needs = {};
             for (const ln of lines) {
                 const l = listings[ln.listingId];
                 if (!l || !l.linked) continue;
-                for (const r of l.recipe) {
+                for (const r of peyaLineRecipe(l, ln.options, expand)) {
                     needs[r.productId] = (needs[r.productId] || 0) + (parseFloat(r.qty) || 0) * (parseFloat(ln.qty) || 0);
                 }
             }
             return needs;
+        }
+
+        // Receta de UNA unidad de la publicación con las opciones elegidas (sin expandir si no se pasa expand)
+        function peyaLineRecipe(listing, optionIds, expand) {
+            const recipe = (listing.recipe || []).slice();
+            const opts = Array.isArray(listing.options) ? listing.options : [];
+            (optionIds || []).forEach(id => {
+                const o = opts.find(x => x.id === id);
+                if (o && Array.isArray(o.recipe)) o.recipe.forEach(r => recipe.push(r));
+            });
+            const merged = {};
+            (expand ? expand(recipe) : recipe).forEach(r => {
+                if (r.productId) merged[r.productId] = (merged[r.productId] || 0) + (parseFloat(r.qty) || 0);
+            });
+            return Object.entries(merged).map(([productId, qty]) => ({ productId, qty: Math.round(qty * 1e6) / 1e6 }));
+        }
+
+        // Preparaciones (compuestos) -> ingredientes, multiplicando cantidades (hasta 5 niveles)
+        function peyaExpandRecipe(recipe, getProduct) {
+            const out = {};
+            const add = (pid, q, depth) => {
+                const p = getProduct(pid);
+                if (p && p.isComposite && Array.isArray(p.components) && p.components.length && depth < 5) {
+                    p.components.forEach(c => add(c.productId, q * (parseFloat(c.quantity) || 1), depth + 1));
+                } else {
+                    out[pid] = (out[pid] || 0) + q;
+                }
+            };
+            (recipe || []).forEach(r => { if (r && r.productId) add(r.productId, parseFloat(r.qty) || 0, 0); });
+            return Object.entries(out).map(([productId, qty]) => ({ productId, qty: Math.round(qty * 1e6) / 1e6 }));
+        }
+
+        // Cuántas unidades de la publicación se pueden hacer con el stock (respetando reservas)
+        function peyaCanMake(expandedRecipe, stockOf, reserves) {
+            let n = Infinity;
+            for (const r of expandedRecipe || []) {
+                const q = parseFloat(r.qty) || 0;
+                if (!(q > 0)) continue;
+                const free = stockOf(r.productId) - (parseFloat((reserves || {})[r.productId]) || 0);
+                n = Math.min(n, Math.max(0, Math.floor(free / q + 1e-9)));
+            }
+            return n === Infinity ? 0 : n;
+        }
+
+        // Descuento por unidad de una promo de PedidosYa (promedio: el 2x1 es la mitad por unidad)
+        //   promo: { type: 'none'|'pct'|'amount'|'2x1'|'2da50', value, share (% a mi cargo), from, to }
+        function peyaPromoActive(promo, dateISO) {
+            if (!promo || !promo.type || promo.type === 'none') return false;
+            if (promo.from && dateISO < promo.from) return false;
+            if (promo.to && dateISO > promo.to) return false;
+            return true;
+        }
+        function peyaPromoOff(price, promo) {
+            if (!promo) return 0;
+            const v = parseFloat(promo.value) || 0;
+            let off = 0;
+            if (promo.type === 'pct') off = price * v / 100;
+            else if (promo.type === 'amount') off = v;
+            else if (promo.type === '2x1') off = price / 2;
+            else if (promo.type === '2da50') off = price / 4;
+            return Math.max(0, Math.min(price, off));
+        }
+
+        // Precio para PedidosYa que deja lo mismo que el precio del local (+ extra %), pagando la
+        // comisión y su IVA. Redondea para arriba a roundTo.
+        function peyaSuggestPrice(base, commissionPct, ivaPct, extraPct, roundTo) {
+            const c = (parseFloat(commissionPct) || 0) / 100 * (1 + (parseFloat(ivaPct) || 0) / 100);
+            if (!(base > 0) || c >= 1) return 0;
+            const raw = base * (1 + (parseFloat(extraPct) || 0) / 100) / (1 - c);
+            const r = roundTo > 0 ? roundTo : 1;
+            return Math.ceil(raw / r - 1e-9) * r;
+        }
+
+        // Lo que te queda de UNA unidad vendida en PedidosYa a "price".
+        // La promo la paga el cliente con descuento; vos ponés "share"% del descuento y PedidosYa el resto.
+        // La comisión (+ IVA) se calcula sobre lo que paga el cliente.
+        function peyaNet(price, commissionPct, ivaPct, promo, cost) {
+            const off = promo ? peyaPromoOff(price, promo) : 0;
+            const share = promo && promo.share != null && promo.share !== '' ? (parseFloat(promo.share) || 0) / 100 : 1;
+            const paid = price - off;
+            const commission = paid * (parseFloat(commissionPct) || 0) / 100 * (1 + (parseFloat(ivaPct) || 0) / 100);
+            const myPromo = off * share;
+            const net = price - myPromo - commission;
+            const c = parseFloat(cost) || 0;
+            return {
+                off: Math.round(off * 100) / 100, myPromo: Math.round(myPromo * 100) / 100, paid: Math.round(paid * 100) / 100,
+                commission: Math.round(commission * 100) / 100, net: Math.round(net * 100) / 100,
+                profit: Math.round((net - c) * 100) / 100, marginPct: net > 0 && c > 0 ? Math.round((net - c) / net * 1000) / 10 : null
+            };
         }
 
         // Faltantes de un pedido contra el stock actual
@@ -39859,7 +39950,11 @@ RESULTADOS:
         function emptyConfig() {
             return {
                 listings: {}, reserves: {}, events: [],
-                settings: { auto: false, mode: 'simulacion', commissions: PEYA_DEFAULT_COMMISSIONS.slice(), commissionIva: null, commissionBase: null },
+                // commissionIva: % de IVA sobre la comisión (null = 21). extraPct: % de más sobre el precio del local.
+                // roundTo: redondeo del precio sugerido. autoPrice: mandar solo los precios desactualizados.
+                // priceMode: 'simulacion' | 'real' (aparte del de pausas).
+                settings: { auto: false, mode: 'simulacion', commissions: PEYA_DEFAULT_COMMISSIONS.slice(), commissionIva: null, commissionBase: null,
+                    extraPct: 0, roundTo: 100, autoPrice: false, priceMode: 'simulacion' },
                 updatedAt: 0
             };
         }
@@ -39945,6 +40040,52 @@ RESULTADOS:
         function stockOf(id) { const p = productById(id); return p ? getProductStock(p) : 0; }
         function costOf(id) { const p = productById(id); return p ? (parseFloat(p.cost) || 0) : 0; }
         function productName(id) { const p = productById(id); return p ? p.name : '(artículo borrado)'; }
+        const expand = recipe => peyaExpandRecipe(recipe, productById);
+        function isWeightProd(p) { return !!(p && p.saleByWeight && p.weightPerUnit > 0); }
+        function todayISO() { return formatDateISO(new Date()); }
+
+        // ---- Precios ----
+        function ivaPct() { const v = cfg.settings.commissionIva; return v === null || v === undefined || v === '' ? 21 : (parseFloat(v) || 0); }
+        function commissionNow() { return peyaCommissionPct(todayISO(), cfg.settings.commissions); }
+        function promoById(id) { return (appState.promotions || []).find(p => p.id === id) || null; }
+        function promoPrice(pr) {
+            if (!pr) return 0;
+            if (pr.type === 'bundle') return parseFloat(pr.bundlePrice || pr.discount) || 0;
+            if (pr.type === 'pack') return parseFloat(pr.packPrice) || 0;
+            return 0;
+        }
+        // Receta que corresponde a una promo/combo del local
+        function promoRecipe(pr) {
+            if (!pr) return [];
+            if (pr.type === 'bundle' && Array.isArray(pr.bundleItems) && pr.bundleItems.length) {
+                return pr.bundleItems.map(bi => ({ productId: (bi.productIds && bi.productIds[0]) || bi.productId, qty: bi.qty || 1 })).filter(r => r.productId);
+            }
+            if (pr.type === 'pack' && Array.isArray(pr.productIds) && pr.productIds.length) return [{ productId: pr.productIds[0], qty: pr.packQty || 2 }];
+            if (pr.type === '2x1' && Array.isArray(pr.productIds) && pr.productIds.length) return [{ productId: pr.productIds[0], qty: 2 }];
+            return (pr.productIds || []).map(id => ({ productId: id, qty: 1 }));
+        }
+        // Precio de la publicación en el local (sin comisión)
+        function localPrice(l) {
+            if (parseFloat(l.basePrice) > 0) return parseFloat(l.basePrice);
+            if (l.source && l.source.type === 'promo') { const v = promoPrice(promoById(l.source.id)); if (v > 0) return v; }
+            return Math.round((l.recipe || []).reduce((s, r) => { const p = productById(r.productId); return s + (p ? (parseFloat(p.salePrice) || 0) * (parseFloat(r.qty) || 0) : 0); }, 0) * 100) / 100;
+        }
+        function listingCost(l, optionIds) {
+            return Math.round(peyaLineRecipe(l, optionIds, expand).reduce((s, r) => s + costOf(r.productId) * r.qty, 0) * 100) / 100;
+        }
+        function suggestedPrice(l) {
+            return peyaSuggestPrice(localPrice(l), commissionNow(), ivaPct(), cfg.settings.extraPct, parseFloat(cfg.settings.roundTo) || 0);
+        }
+        // Precio que debería tener en PedidosYa: el sugerido, o el fijo si se eligió así
+        function targetPrice(l) {
+            if (l.priceFollow === false) return parseFloat(l.targetPrice) || 0;
+            return suggestedPrice(l);
+        }
+        function priceOutdated(l) {
+            const t = targetPrice(l);
+            return !!(l.linked && !l.missing && t > 0 && Math.abs(t - (parseFloat(l.price) || 0)) >= 1);
+        }
+        function activePromo(l) { return peyaPromoActive(l.promo, todayISO()) ? l.promo : null; }
 
         // Se llama en cada guardado de Kiosco Pro (venta, compra, ajuste, merma, sync...)
         let evalTimer = null;
@@ -39959,7 +40100,21 @@ RESULTADOS:
             if (currentSection === 'peya') render();
             // Solo el principal decide pausas automáticas (el stock "manda" ahí)
             if (!isMasterDevice()) return;
-            const plan = peyaPlan(cfg, stockOf).filter(p => !p.already);
+            // Precios: si está "actualizar solo", se mandan los desactualizados que siguen el sugerido
+            // (no se reintenta un precio que ya dio error).
+            if (cfg.settings.autoPrice) {
+                Object.values(cfg.listings).forEach(l => {
+                    if (l.pricePending || l.priceFollow === false || !priceOutdated(l)) return;
+                    const t = targetPrice(l);
+                    if (l.priceErrorFor === t) return;
+                    l.pricePending = { price: t, by: 'auto', at: Date.now(), from: parseFloat(l.price) || 0 };
+                    l.priceError = null;
+                    saveListing(l);
+                    addEvent({ type: 'price', listingId: l.id, name: l.name, category: l.category, by: 'auto', result: 'pendiente',
+                        detail: 'Precio $' + formatMoney(l.price || 0) + ' → $' + formatMoney(t) });
+                });
+            }
+            const plan = peyaPlan(cfg, stockOf, expand).filter(p => !p.already);
             const sig = JSON.stringify(plan);
             if (sig === lastPlanSig) return;
             lastPlanSig = sig;
@@ -39976,15 +40131,18 @@ RESULTADOS:
         }
 
         function describeStock(l) {
-            return (l.recipe || []).map(r => productName(r.productId) + ': ' + fmtQty(stockOf(r.productId)) + ' (necesita ' + fmtQty((parseFloat(r.qty) || 0) + (parseFloat(cfg.reserves[r.productId]) || 0)) + ')').join(' · ');
+            return expand(l.recipe || []).map(r => productName(r.productId) + ': ' + fmtQty(stockOf(r.productId)) + ' (necesita ' + fmtQty((parseFloat(r.qty) || 0) + (parseFloat(cfg.reserves[r.productId]) || 0)) + ')').join(' · ');
         }
         function fmtQty(n) { return (Math.round((parseFloat(n) || 0) * 1000) / 1000).toLocaleString('es-AR'); }
 
         // Cola de órdenes para la extensión (lo pedido a mano primero, pausas antes que activaciones)
         function peyaQueue() {
             const rank = l => (l.pending.by === 'manual' ? 0 : 10) + (l.pending.action === 'pause' ? 0 : 1);
-            return Object.values(cfg.listings).filter(l => l.pending).sort((a, b) => rank(a) - rank(b) || a.pending.at - b.pending.at)
+            const toggles = Object.values(cfg.listings).filter(l => l.pending).sort((a, b) => rank(a) - rank(b) || a.pending.at - b.pending.at)
                 .map(l => ({ listingId: l.id, category: l.category, name: l.name, action: l.pending.action, by: l.pending.by, at: l.pending.at }));
+            const prices = Object.values(cfg.listings).filter(l => l.pricePending).sort((a, b) => a.pricePending.at - b.pricePending.at)
+                .map(l => ({ listingId: l.id, category: l.category, name: l.name, action: 'price', price: l.pricePending.price, by: l.pricePending.by, at: l.pricePending.at }));
+            return toggles.concat(prices);
         }
 
         // La extensión confirma (o no) lo que leyó en el portal después del cambio.
@@ -40024,7 +40182,7 @@ RESULTADOS:
             if (l.pending) { showNotification('Ya hay un cambio en curso para esta publicación', 'info'); return; }
             const isActive = l.confirmed === 'active';
             if (!isActive) {
-                const ev = peyaEvaluate(l, stockOf, cfg.reserves);
+                const ev = peyaEvaluate(l, stockOf, cfg.reserves, expand);
                 if (!ev.ok) {
                     const lines = ev.missing.map(m => '• ' + productName(m.productId) + ': hay ' + fmtQty(m.have) + ', necesita ' + fmtQty(m.need)).join('\n');
                     if (!(await showConfirmModal('⚠️ No hay stock suficiente para "' + l.name + '":\n' + lines + '\n\n¿Activarla igual?'))) return;
@@ -40048,6 +40206,57 @@ RESULTADOS:
             render();
         }
 
+        // ---- Precios en PedidosYa ----
+        async function requestPrice(id, price, by) {
+            const l = cfg.listings[id];
+            if (!l || l.missing) return;
+            const t = Math.round((parseFloat(price) || targetPrice(l)) * 100) / 100;
+            if (!(t > 0)) { showNotification('No hay un precio para mandar', 'warning'); return; }
+            l.pricePending = { price: t, by: by || 'manual', at: Date.now(), from: parseFloat(l.price) || 0 };
+            l.priceError = null; l.priceErrorFor = null;
+            await saveListing(l);
+            addEvent({ type: 'price', listingId: l.id, name: l.name, category: l.category, by: by || 'manual', result: 'pendiente',
+                detail: 'Precio $' + formatMoney(l.price || 0) + ' → $' + formatMoney(t) });
+            window.dispatchEvent(new CustomEvent('peya-queue', { detail: peyaQueue() }));
+            render();
+        }
+        async function cancelPrice(id) {
+            const l = cfg.listings[id];
+            if (!l || !l.pricePending) return;
+            addEvent({ type: 'price', listingId: l.id, name: l.name, category: l.category, by: l.pricePending.by, result: 'cancelado', detail: 'Precio $' + formatMoney(l.pricePending.price) });
+            l.pricePending = null; l.priceSimulated = null;
+            await saveListing(l);
+            render();
+        }
+        async function updateAllPrices() {
+            const list = Object.values(cfg.listings).filter(l => !l.pricePending && priceOutdated(l));
+            if (!list.length) { showNotification('Todos los precios están al día', 'success'); return; }
+            const lines = list.slice(0, 25).map(l => '• ' + l.name + ': $' + formatMoney(l.price || 0) + ' → $' + formatMoney(targetPrice(l))).join('\n');
+            if (!(await showConfirmModal('¿Mandar a cambiar ' + list.length + ' precio(s) en PedidosYa?\n\n' + lines + (list.length > 25 ? '\n…' : '') +
+                (cfg.settings.priceMode === 'real' ? '\n\nModo REAL: la extensión los cambia de verdad, de a uno.' : '\n\nModo simulación: solo muestra qué haría.')))) return;
+            for (const l of list) await requestPrice(l.id, targetPrice(l), 'manual');
+        }
+        async function setPriceSetting(key, value) {
+            const s = cfg.settings;
+            if (key === 'commissionNow') {
+                // Cambia el % desde hoy (queda el historial para los pedidos viejos)
+                const v = parseFloat(value);
+                if (isNaN(v) || v < 0 || v >= 100) return;
+                const list = (s.commissions && s.commissions.length ? s.commissions : PEYA_DEFAULT_COMMISSIONS).filter(c => c.from !== todayISO());
+                s.commissions = list.concat({ from: todayISO(), pct: v }).sort((a, b) => (a.from < b.from ? -1 : 1));
+            } else if (key === 'priceMode') {
+                if (value === 'real' && !(await showConfirmModal('¿Precios en modo REAL?\n\nLa extensión va a escribir los precios de verdad en el portal de PedidosYa, de a uno, y los verifica recargando.\nProbalo antes con un producto desde la página puente.'))) { render(); return; }
+                s.priceMode = value;
+            } else if (key === 'autoPrice') s.autoPrice = !!value;
+            else if (key === 'commissionIva' || key === 'extraPct' || key === 'roundTo') {
+                const v = parseFloat(value);
+                s[key] = isNaN(v) || v < 0 ? (key === 'roundTo' ? 100 : 0) : v;
+            }
+            await saveSettings();
+            scheduleEvaluate();
+            render();
+        }
+
         async function setAuto(on) {
             cfg.settings.auto = !!on;
             lastPlanSig = '';
@@ -40063,34 +40272,71 @@ RESULTADOS:
         }
 
         // ---- Editor de enlaces ----
+        // editing = copia de la publicación + _reserves (copia de las reservas) + _sendPrice
         function openEditor(id) {
             const l = cfg.listings[id];
             if (!l) return;
             editing = JSON.parse(JSON.stringify(l));
             if (!Array.isArray(editing.recipe)) editing.recipe = [];
             if (!editing.recipe.length) editing.recipe.push({ productId: '', qty: 1 });
+            if (!Array.isArray(editing.options)) editing.options = [];
+            if (!editing.promo) editing.promo = { type: 'none', value: '', share: 100, from: '', to: '' };
+            if (editing.priceFollow === undefined) editing.priceFollow = true;
+            editing._reserves = Object.assign({}, cfg.reserves);
+            editing._sendPrice = true;
             renderEditor();
         }
         function closeEditor() { editing = null; const m = document.getElementById('peya-editor'); if (m) m.remove(); }
+        const cleanRecipe = rec => (rec || []).filter(r => r.productId && (parseFloat(r.qty) || 0) > 0).map(r => ({ productId: r.productId, qty: parseFloat(r.qty) }));
         async function saveEditor() {
-            const lines = editing.recipe.filter(r => r.productId && (parseFloat(r.qty) || 0) > 0);
+            const lines = cleanRecipe(editing.recipe);
             if (!lines.length) { showNotification('Elegí al menos un artículo con cantidad', 'error'); return; }
+            const opts = (editing.options || []).filter(o => String(o.name || '').trim()).map(o => ({
+                id: o.id || ('OPT-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)),
+                group: String(o.group || '').trim(), name: String(o.name).trim(), extra: parseFloat(o.extra) || 0, recipe: cleanRecipe(o.recipe)
+            }));
+            const pr = editing.promo || {};
             const l = cfg.listings[editing.id];
-            l.recipe = lines.map(r => ({ productId: r.productId, qty: parseFloat(r.qty) }));
+            l.recipe = lines;
+            l.options = opts;
+            l.source = editing.source || null;
+            l.promo = pr.type && pr.type !== 'none'
+                ? { type: pr.type, value: parseFloat(pr.value) || 0, share: pr.share === '' || pr.share == null ? 100 : Math.max(0, Math.min(100, parseFloat(pr.share) || 0)), from: pr.from || '', to: pr.to || '' }
+                : null;
+            l.basePrice = parseFloat(editing.basePrice) > 0 ? parseFloat(editing.basePrice) : null;
+            l.priceFollow = editing.priceFollow !== false;
+            l.targetPrice = l.priceFollow ? null : (parseFloat(editing.targetPrice) || null);
             l.linked = true;
             l.auto = editing.auto !== false;
+            l.updatedAt = Date.now();
+            const send = editing._sendPrice && priceOutdated(l) && !l.pricePending;
             await saveListing(l);
-            // Reservas por artículo (valen para todas las publicaciones que lo usan)
-            document.querySelectorAll('#peya-editor [data-reserve]').forEach(inp => {
-                const v = parseFloat(inp.value);
-                cfg.reserves[inp.dataset.reserve] = isNaN(v) || v < 0 ? 0 : v;
-            });
+            // Reservas por ingrediente (valen para todas las publicaciones que lo usan)
+            Object.entries(editing._reserves || {}).forEach(([pid, v]) => { const n = parseFloat(v); cfg.reserves[pid] = isNaN(n) || n < 0 ? 0 : n; });
             await saveReserves();
             closeEditor();
             lastPlanSig = '';
+            if (send) await requestPrice(l.id, targetPrice(l), 'manual');
             scheduleEvaluate();
             render();
-            showNotification('Publicación enlazada', 'success');
+            showNotification('Publicación enlazada' + (send ? ' · precio en cola para PedidosYa' : ''), 'success');
+        }
+        // Llenar desde un artículo, preparación o combo del local
+        function fillFrom(value) {
+            if (!value) return;
+            const [type, id] = value.split(':');
+            if (type === 'promo') {
+                const pr = promoById(id);
+                const rec = promoRecipe(pr);
+                if (!rec.length) { showNotification('Ese combo no tiene artículos cargados', 'warning'); return; }
+                editing.recipe = rec;
+                editing.source = { type: 'promo', id };
+            } else {
+                editing.recipe = [{ productId: id, qty: 1 }];
+                editing.source = { type: 'product', id };
+            }
+            editing.basePrice = null;
+            renderEditor();
         }
 
         // Alta manual (provisoria, hasta tener "Traer productos" con la extensión)
@@ -40147,7 +40393,7 @@ RESULTADOS:
             const customer = (document.getElementById('peya-order-customer').value || '').trim();
             const discount = parseFloat(document.getElementById('peya-order-discount').value) || 0;
             const lines = orderLines.filter(l => l.listingId && (parseFloat(l.qty) || 0) > 0)
-                .map(l => ({ listingId: l.listingId, qty: parseFloat(l.qty), price: parseFloat(l.price) || 0 }));
+                .map(l => ({ listingId: l.listingId, qty: parseFloat(l.qty), price: parseFloat(l.price) || 0, options: (l.options || []).slice() }));
             return { number, customer, discount, lines };
         }
 
@@ -40166,7 +40412,7 @@ RESULTADOS:
             const unlinked = f.lines.filter(ln => !(cfg.listings[ln.listingId] || {}).linked);
             if (unlinked.length) { showNotification('Hay publicaciones sin enlazar en el pedido', 'error'); return; }
 
-            const needs = peyaOrderNeeds(f.lines, cfg.listings);
+            const needs = peyaOrderNeeds(f.lines, cfg.listings, expand);
             const shorts = peyaShortfalls(needs, stockOf);
             if (shorts.length) {
                 const msg = shorts.map(s => '• ' + productName(s.productId) + ': FALTAN ' + fmtQty(s.missing) + ' (hay ' + fmtQty(s.have) + ', el pedido usa ' + fmtQty(s.need) + ')').join('\n');
@@ -40180,9 +40426,11 @@ RESULTADOS:
             const listingsInfo = [];
             for (const ln of f.lines) {
                 const l = cfg.listings[ln.listingId];
-                listingsInfo.push({ listingId: l.id, category: l.category, name: l.name, qty: ln.qty, price: ln.price,
-                    recipe: l.recipe.map(r => ({ productId: r.productId, qty: r.qty })) });
-                for (const a of peyaAllocate(ln.price * ln.qty, l.recipe, ln.qty, costOf)) {
+                const lineRecipe = peyaLineRecipe(l, ln.options, expand);
+                const optNames = (ln.options || []).map(id => (l.options || []).find(o => o.id === id)).filter(Boolean).map(o => o.name);
+                listingsInfo.push({ listingId: l.id, category: l.category, name: l.name + (optNames.length ? ' (' + optNames.join(', ') + ')' : ''), qty: ln.qty, price: ln.price,
+                    options: optNames, recipe: lineRecipe.map(r => ({ productId: r.productId, qty: r.qty })) });
+                for (const a of peyaAllocate(ln.price * ln.qty, lineRecipe, ln.qty, costOf)) {
                     const b = byProduct[a.productId] || (byProduct[a.productId] = { units: 0, money: 0 });
                     b.units += a.units;
                     b.money += a.unitPrice * a.units;
@@ -40262,6 +40510,7 @@ RESULTADOS:
             saveToLocalStorage();
             try { renderAll(); } catch (_) {}
             orderLines = [];
+            Object.assign(orderForm, { number: '', customer: '', discount: '', discountTouched: false });
             showNotification('✅ Pedido ' + f.number + ' cargado' + (missingCost.length ? ' (⚠️ hay artículos sin costo cargado: la ganancia no es exacta)' : ''), missingCost.length ? 'warning' : 'success', 7000);
             render();
         }
@@ -40367,22 +40616,50 @@ RESULTADOS:
             const byCat = {};
             list.forEach(l => { (byCat[l.category] = byCat[l.category] || []).push(l); });
             const cats = Object.keys(byCat).sort((a, b) => a.localeCompare(b, 'es'));
+            const comm = commissionNow(), iva = ivaPct();
             const rows = cats.map(cat => `
                 <div class="bg-white rounded-2xl shadow-sm overflow-hidden">
                     <div class="px-4 py-2 bg-gray-50 font-bold text-gray-700">${esc(cat)}</div>
                     ${byCat[cat].sort((a, b) => a.name.localeCompare(b.name, 'es')).map(l => {
-                        const ev = peyaEvaluate(l, stockOf, cfg.reserves);
+                        const ev = peyaEvaluate(l, stockOf, cfg.reserves, expand);
                         const st = peyaStatus(l, ev);
                         const on = l.pending ? l.pending.action === 'activate' : l.confirmed === 'active';
-                        const recipe = (l.recipe || []).map(r => {
+                        const exp = l.linked ? expand(l.recipe || []) : [];
+                        const recipe = exp.map(r => {
+                            const p = productById(r.productId);
+                            const w = isWeightProd(p);
+                            const fmt = v => w ? fmtQty(Math.round(v * p.weightPerUnit)) + ' g' : fmtQty(v);
                             const need = (parseFloat(r.qty) || 0) + (parseFloat(cfg.reserves[r.productId]) || 0);
                             const have = stockOf(r.productId);
-                            return `<span class="${have >= need ? 'text-gray-600' : 'text-red-600 font-semibold'}">${esc(productName(r.productId))}: usa ${fmtQty(r.qty)} · hay ${fmtQty(have)} (mín. ${fmtQty(need)})</span>`;
+                            return `<span class="${have >= need ? 'text-gray-600' : 'text-red-600 font-semibold'}">${esc(productName(r.productId))}: usa ${fmt(r.qty)} · hay ${fmt(have)} (mín. ${fmt(need)})</span>`;
                         }).join('<br>');
+                        const canMake = l.linked ? peyaCanMake(exp, stockOf, cfg.reserves) : null;
+                        // Precio
+                        let priceHtml = '';
+                        if (l.linked) {
+                            const cost = listingCost(l);
+                            const t = targetPrice(l);
+                            const promo = activePromo(l);
+                            const n = (l.price > 0) ? peyaNet(l.price, comm, iva, promo, cost) : null;
+                            priceHtml = `<div class="text-xs mt-1 text-gray-600">Local $${formatMoney(localPrice(l))} · PedidosYa <b>$${formatMoney(l.price || 0)}</b>`
+                                + (n ? ` · te queda $${formatMoney(n.net)} · <span class="${n.profit < 0 ? 'text-red-600 font-bold' : ''}">ganancia $${formatMoney(n.profit)}${n.marginPct != null ? ' (' + n.marginPct + '%)' : ''}</span>` : '')
+                                + (promo ? ` · <span class="text-pink-700 font-semibold">promo ${promo.type === 'pct' ? promo.value + '%' : promo.type === 'amount' ? '$' + formatMoney(promo.value) : promo.type === '2x1' ? '2x1' : '2.ª al 50%'}</span>` : '')
+                                + ((l.options || []).length ? ` · ${(l.options || []).length} opción(es)` : '')
+                                + `</div>`;
+                            if (l.pricePending) {
+                                const sim = l.priceSimulated && l.priceSimulated.at === l.pricePending.at;
+                                priceHtml += `<div class="text-xs mt-1 text-blue-700">💲 ${sim ? 'Simulado: ' + esc(l.priceSimulated.detail || '') : 'Cambiando precio a $' + formatMoney(l.pricePending.price) + '…'} <button onclick="peyaUI.cancelPrice('${l.id}')" class="underline text-gray-500">cancelar</button></div>`;
+                            } else if (priceOutdated(l)) {
+                                priceHtml += `<div class="text-xs mt-1 text-orange-700 font-semibold">⚠️ Debería estar a $${formatMoney(t)}${l.priceFollow === false ? ' (precio fijo)' : ' (con la comisión del ' + comm + '%)'}
+                                    <button onclick="peyaUI.requestPrice('${l.id}')" class="ml-1 px-2 py-0.5 rounded bg-orange-600 text-white">Actualizar en PedidosYa</button></div>`;
+                            }
+                            if (l.priceError) priceHtml += `<div class="text-xs text-red-600 mt-1">⚠️ Precio: ${esc(l.priceError)}</div>`;
+                        }
                         return `<div class="px-4 py-3 border-t flex items-center gap-3 flex-wrap">
                             <div class="flex-1 min-w-[220px]">
-                                <div class="font-semibold text-gray-800">${esc(l.name)} <span class="text-gray-400 font-normal">$${formatMoney(l.price || 0)}</span></div>
+                                <div class="font-semibold text-gray-800">${esc(l.name)}${canMake !== null ? ` <span class="ml-1 text-xs font-normal px-2 py-0.5 rounded-full ${canMake > 0 ? 'bg-green-50 text-green-700' : 'bg-red-50 text-red-600'}">se pueden hacer ${fmtQty(canMake)}</span>` : ` <span class="text-gray-400 font-normal">$${formatMoney(l.price || 0)}</span>`}</div>
                                 <div class="text-xs mt-1">${recipe || '<span class="text-yellow-700">Sin receta: no se toca hasta que la enlaces</span>'}</div>
+                                ${priceHtml}
                                 ${l.error ? `<div class="text-xs text-red-600 mt-1">⚠️ ${esc(l.error)}</div>` : ''}
                             </div>
                             <span class="px-2 py-1 rounded-full text-xs font-bold ${BADGE[st.key]}">${st.label}${l.pending ? ' (' + (l.pending.action === 'pause' ? 'pausar' : 'activar') + ', ' + (l.pending.by === 'manual' ? 'a mano' : 'auto') + ')' : ''}</span>
@@ -40394,10 +40671,29 @@ RESULTADOS:
                         </div>`;
                     }).join('')}
                 </div>`).join('');
+            const s = cfg.settings;
+            const outdatedCount = list.filter(l => !l.pricePending && priceOutdated(l)).length;
+            const future = (s.commissions || []).filter(c => c.from > todayISO()).sort((a, b) => (a.from < b.from ? -1 : 1));
+            const priceBox = `<div class="bg-white rounded-2xl shadow-sm p-4 space-y-2">
+                    <div class="flex flex-wrap gap-3 items-center text-sm">
+                        <b class="text-gray-800">💲 Precios y comisión</b>
+                        <label>Comisión hoy <input type="number" min="0" max="99" step="any" value="${esc(comm)}" onchange="peyaUI.setPriceSetting('commissionNow',this.value)" class="border rounded-lg px-2 py-1 w-16"> %</label>
+                        <label>IVA de la comisión <input type="number" min="0" step="any" value="${esc(iva)}" onchange="peyaUI.setPriceSetting('commissionIva',this.value)" class="border rounded-lg px-2 py-1 w-16"> %</label>
+                        <label>Extra sobre el local <input type="number" min="0" step="any" value="${esc(s.extraPct || 0)}" onchange="peyaUI.setPriceSetting('extraPct',this.value)" class="border rounded-lg px-2 py-1 w-16"> %</label>
+                        <label>Redondear a $ <input type="number" min="1" step="any" value="${esc(s.roundTo || 100)}" onchange="peyaUI.setPriceSetting('roundTo',this.value)" class="border rounded-lg px-2 py-1 w-20"></label>
+                    </div>
+                    <div class="flex flex-wrap gap-3 items-center text-sm">
+                        <label class="flex items-center gap-1"><input type="checkbox" ${s.autoPrice ? 'checked' : ''} onchange="peyaUI.setPriceSetting('autoPrice',this.checked)"> Actualizar precios solo (los que siguen el sugerido)</label>
+                        <button onclick="peyaUI.setPriceSetting('priceMode','${s.priceMode === 'real' ? 'simulacion' : 'real'}')" class="px-3 py-1 rounded-full text-xs font-bold ${s.priceMode === 'real' ? 'bg-red-600 text-white' : 'bg-yellow-100 text-yellow-800'}">Precios: ${s.priceMode === 'real' ? 'MODO REAL' : 'simulación'}</button>
+                        ${outdatedCount ? `<button onclick="peyaUI.updateAllPrices()" class="px-3 py-1 rounded-lg bg-orange-600 text-white font-semibold">Actualizar ${outdatedCount} precio(s) desactualizado(s)</button>` : '<span class="text-green-700 text-xs">Precios al día</span>'}
+                    </div>
+                    <p class="text-xs text-gray-500">Sugerido = precio del local ÷ (1 − comisión × (1 + IVA)), + extra, redondeado para arriba: así te queda lo mismo que vendiendo en el mostrador.${future.length ? ' Programado: ' + future.map(c => c.pct + '% desde el ' + c.from.split('-').reverse().join('/')).join(', ') + '.' : ''}</p>
+                </div>`;
             return `<div class="space-y-4">
+                ${priceBox}
                 <div class="bg-white rounded-2xl shadow-sm p-4 flex flex-wrap gap-2 items-center">
                     <button onclick="peyaUI.fetchPortal()" class="px-4 py-2 rounded-xl bg-[#fa0050] text-white font-semibold ${extOn() ? '' : 'opacity-50'}">Traer productos de PedidosYa</button>
-                    <span class="text-xs text-gray-500">${extOn() ? 'La extensión recorre el portal solo leyendo.' : 'Abrí la página puente en Chrome, junto al portal.'}</span>
+                    <span class="text-xs text-gray-500">${extOn() ? 'La extensión recorre el portal solo leyendo.' : 'Abrí la página puente en Chrome (la extensión abre el portal sola).'}</span>
                     <details class="ml-auto text-sm"><summary class="cursor-pointer text-gray-500">Agregar a mano (provisorio)</summary>
                         <div class="flex flex-wrap gap-2 mt-2">
                             <input id="peya-new-cat" placeholder="Categoría exacta" class="border rounded-lg px-2 py-1">
@@ -40418,64 +40714,241 @@ RESULTADOS:
                 m.className = 'fixed inset-0 bg-black/50 z-[90] flex items-center justify-center p-4';
                 document.body.appendChild(m);
             }
+            const keepScroll = m.firstElementChild ? m.firstElementChild.scrollTop : 0;
+            const e = editing;
             const prods = activeProducts().slice().sort((a, b) => String(a.name).localeCompare(String(b.name), 'es'));
-            const opts = sel => '<option value="">Elegí un artículo...</option>' + prods.map(p => `<option value="${esc(p.id)}" ${p.id === sel ? 'selected' : ''}>${esc(p.name)} (stock ${fmtQty(getProductStock(p))})</option>`).join('');
-            m.innerHTML = `<div class="bg-white rounded-2xl p-5 w-full max-w-2xl max-h-[90vh] overflow-y-auto space-y-3">
+            const preps = prods.filter(p => p.isComposite);
+            const arts = prods.filter(p => !p.isComposite);
+            const prodLabel = p => esc(p.name) + (p.isComposite ? ' (se pueden hacer ' + fmtQty(getProductStock(p)) + ')' : ' (stock ' + (isWeightProd(p) ? fmtQty(Math.round(getProductStock(p) * p.weightPerUnit)) + ' g' : fmtQty(getProductStock(p))) + ')');
+            const prodOpts = sel => '<option value="">Elegí...</option>'
+                + (preps.length ? '<optgroup label="Preparaciones (recetas)">' + preps.map(p => `<option value="${esc(p.id)}" ${p.id === sel ? 'selected' : ''}>${prodLabel(p)}</option>`).join('') + '</optgroup>' : '')
+                + '<optgroup label="Artículos">' + arts.map(p => `<option value="${esc(p.id)}" ${p.id === sel ? 'selected' : ''}>${prodLabel(p)}</option>`).join('') + '</optgroup>';
+            const promos = (appState.promotions || []).filter(p => p && p.name && promoRecipe(p).length);
+            const fillOpts = '<option value="">Cargar desde un artículo, preparación o combo del local...</option>'
+                + (promos.length ? '<optgroup label="Combos y promos del local">' + promos.map(p => `<option value="promo:${esc(p.id)}">${esc(p.name)}${promoPrice(p) ? ' · $' + formatMoney(promoPrice(p)) : ''}</option>`).join('') + '</optgroup>' : '')
+                + (preps.length ? '<optgroup label="Preparaciones">' + preps.map(p => `<option value="product:${esc(p.id)}">${esc(p.name)} · $${formatMoney(p.salePrice || 0)}</option>`).join('') + '</optgroup>' : '')
+                + '<optgroup label="Artículos">' + arts.map(p => `<option value="product:${esc(p.id)}">${esc(p.name)} · $${formatMoney(p.salePrice || 0)}</option>`).join('') + '</optgroup>';
+            // Cantidad: en gramos si el artículo va por peso
+            const qtyInput = (kind, i, j, r) => {
+                const p = productById(r.productId);
+                if (isWeightProd(p)) return `<input type="number" min="0" step="any" value="${esc(Math.round((parseFloat(r.qty) || 0) * p.weightPerUnit * 100) / 100)}" onchange="peyaUI.editSet('${kind}',${i},${j},'grams',this.value)" class="border rounded-lg px-2 py-1 w-20"> g`;
+                return `<input type="number" min="0" step="any" value="${esc(r.qty)}" onchange="peyaUI.editSet('${kind}',${i},${j},'qty',this.value)" class="border rounded-lg px-2 py-1 w-20">`;
+            };
+            const recipeRows = (kind, list, i) => list.map((r, j) => `<div class="flex gap-2 items-center flex-wrap">
+                    <select onchange="peyaUI.editSet('${kind}',${i},${j},'productId',this.value)" class="border rounded-lg px-2 py-1 flex-1 min-w-[200px] text-sm">${prodOpts(r.productId)}</select>
+                    <span class="text-sm text-gray-600">usa</span> ${qtyInput(kind, i, j, r)}
+                    <button onclick="peyaUI.editSet('${kind}-del',${i},${j})" class="text-red-500 text-sm" title="Quitar">✕</button></div>`).join('');
+
+            // Ingredientes que descuenta (preparaciones abiertas) y reservas
+            const exp = expand(cleanRecipe(e.recipe));
+            const canMake = peyaCanMake(exp, stockOf, e._reserves);
+            const ingRows = exp.map(r => {
+                const p = productById(r.productId);
+                const w = isWeightProd(p);
+                const fmt = v => w ? fmtQty(Math.round(v * p.weightPerUnit)) + ' g' : fmtQty(v);
+                const have = stockOf(r.productId);
+                const res = parseFloat(e._reserves[r.productId]) || 0;
+                const bad = have < r.qty + res;
+                return `<tr class="border-t ${bad ? 'text-red-600 font-semibold' : ''}">
+                    <td class="py-1 pr-2">${esc(productName(r.productId))}</td><td class="px-2 text-right">${fmt(r.qty)}</td><td class="px-2 text-right">${fmt(have)}</td>
+                    <td class="px-2"><input type="number" min="0" step="any" value="${esc(res)}" onchange="peyaUI.editSet('reserve',0,0,'${esc(r.productId)}',this.value)" class="border rounded px-1 py-0.5 w-16 text-right"></td></tr>`;
+            }).join('');
+
+            // Opciones / agregados
+            const optRows = (e.options || []).map((o, i) => `<div class="border rounded-xl p-2 space-y-2 bg-gray-50">
+                    <div class="flex gap-2 items-center flex-wrap">
+                        <input placeholder="Grupo (ej. Gaseosa)" value="${esc(o.group || '')}" onchange="peyaUI.editSet('opt',${i},0,'group',this.value)" class="border rounded-lg px-2 py-1 w-36 text-sm">
+                        <input placeholder="Opción (ej. Con queso)" value="${esc(o.name || '')}" onchange="peyaUI.editSet('opt',${i},0,'name',this.value)" class="border rounded-lg px-2 py-1 flex-1 min-w-[140px] text-sm">
+                        <label class="text-sm">+$ <input type="number" min="0" step="any" value="${esc(o.extra || 0)}" onchange="peyaUI.editSet('opt',${i},0,'extra',this.value)" class="border rounded-lg px-2 py-1 w-24"></label>
+                        <button onclick="peyaUI.editSet('opt-del',${i},0)" class="text-red-500 text-sm">Quitar opción</button>
+                    </div>
+                    ${recipeRows('optrec', o.recipe || [], i)}
+                    <button onclick="peyaUI.editSet('optrec-add',${i},0)" class="text-xs text-purple-700">+ qué descuenta esta opción</button>
+                </div>`).join('');
+
+            // Precio
+            const pr = e.promo || { type: 'none' };
+            const base = localPrice(e);
+            const comm = commissionNow();
+            const iva = ivaPct();
+            const sug = suggestedPrice(e);
+            const target = e.priceFollow === false ? (parseFloat(e.targetPrice) || 0) : sug;
+            const portal = parseFloat(e.price) || 0;
+            const cost = listingCost(e);
+            const promoNow = peyaPromoActive(pr, todayISO()) ? pr : null;
+            const col = (price, hl) => {
+                if (!(price > 0)) return `<td class="px-2 text-center text-gray-400">—</td>`;
+                const n = peyaNet(price, comm, iva, promoNow, cost);
+                return `<td class="px-2 text-right ${hl ? 'font-semibold' : ''}">$${formatMoney(price)}<br>
+                    ${n.off ? `<span class="text-xs text-gray-500">cliente paga $${formatMoney(n.paid)}</span><br>` : ''}
+                    <span class="text-xs text-gray-500">comisión −$${formatMoney(n.commission)}</span><br>
+                    ${n.myPromo ? `<span class="text-xs text-gray-500">promo a tu cargo −$${formatMoney(n.myPromo)}</span><br>` : ''}
+                    <span class="text-green-700">te queda $${formatMoney(n.net)}</span><br>
+                    <span class="text-xs ${n.profit < 0 ? 'text-red-600 font-bold' : 'text-gray-600'}">ganancia $${formatMoney(n.profit)}${n.marginPct != null ? ' (' + n.marginPct + '%)' : ''}</span></td>`;
+            };
+            const localNet = base > 0 ? `<td class="px-2 text-right">$${formatMoney(base)}<br><span class="text-xs text-gray-600">ganancia $${formatMoney(base - cost)}${cost > 0 && base > 0 ? ' (' + Math.round((base - cost) / base * 1000) / 10 + '%)' : ''}</span></td>` : '<td class="px-2 text-center text-gray-400">—</td>';
+            const outdated = target > 0 && Math.abs(target - portal) >= 1;
+
+            m.innerHTML = `<div class="bg-white rounded-2xl p-5 w-full max-w-3xl max-h-[92vh] overflow-y-auto space-y-4">
                 <div class="flex justify-between items-start"><div>
-                    <div class="text-xs text-gray-500">${esc(editing.category)}</div>
-                    <div class="text-lg font-bold">${esc(editing.name)}</div></div>
+                    <div class="text-xs text-gray-500">${esc(e.category)}</div>
+                    <div class="text-lg font-bold">${esc(e.name)}</div>
+                    <div class="text-xs text-gray-500">En PedidosYa hoy: $${formatMoney(portal)}</div></div>
                     <button onclick="peyaUI.closeEditor()" class="text-gray-400 text-xl">✕</button></div>
-                <p class="text-sm text-gray-600">¿De qué artículos de Kiosco Pro descuenta y cuántas unidades de cada uno? La <b>reserva</b> es por artículo y vale para todas las publicaciones que lo usan.</p>
-                ${editing.recipe.map((r, i) => `<div class="flex gap-2 items-center flex-wrap border rounded-xl p-2">
-                    <select onchange="peyaUI.editLine(${i},'productId',this.value)" class="border rounded-lg px-2 py-1 flex-1 min-w-[200px]">${opts(r.productId)}</select>
-                    <label class="text-sm">Consume <input type="number" min="0" step="any" value="${esc(r.qty)}" onchange="peyaUI.editLine(${i},'qty',this.value)" class="border rounded-lg px-2 py-1 w-20"></label>
-                    ${r.productId ? `<label class="text-sm">Reserva <input data-reserve="${esc(r.productId)}" type="number" min="0" step="any" value="${esc(cfg.reserves[r.productId] || 0)}" class="border rounded-lg px-2 py-1 w-20"></label>` : ''}
-                    <button onclick="peyaUI.editLine(${i},'remove')" class="text-red-500 text-sm">Quitar</button>
-                </div>`).join('')}
-                <button onclick="peyaUI.editLine(-1,'add')" class="text-sm text-purple-700">+ Agregar artículo</button>
-                <label class="flex items-center gap-2 text-sm"><input type="checkbox" ${editing.auto !== false ? 'checked' : ''} onchange="peyaUI.editAuto(this.checked)"> Control automático (pausar/activar según stock)</label>
-                <div class="flex gap-2 justify-end"><button onclick="peyaUI.closeEditor()" class="px-4 py-2 rounded-xl bg-gray-200">Cancelar</button>
+
+                <section class="space-y-2">
+                    <h4 class="font-bold text-gray-800">1. Qué es en Kiosco Pro</h4>
+                    <select onchange="peyaUI.fillFrom(this.value)" class="border rounded-lg px-2 py-2 w-full text-sm bg-purple-50">${fillOpts}</select>
+                    <p class="text-xs text-gray-500">O armalo a mano: artículos y preparaciones (una preparación descuenta sus ingredientes). Por cada unidad vendida en PedidosYa:</p>
+                    ${recipeRows('recipe', e.recipe, 0)}
+                    <button onclick="peyaUI.editSet('recipe-add',0,0)" class="text-sm text-purple-700">+ Agregar artículo o preparación</button>
+                </section>
+
+                <section class="space-y-2">
+                    <h4 class="font-bold text-gray-800">2. Lo que descuenta del stock <span class="font-normal text-sm ${canMake > 0 ? 'text-green-700' : 'text-red-600'}">· se pueden hacer ${fmtQty(canMake)}</span></h4>
+                    ${exp.length ? `<table class="w-full text-sm"><thead><tr class="text-xs text-gray-500"><th class="text-left">Ingrediente</th><th class="text-right px-2">Usa</th><th class="text-right px-2">Hay</th><th class="text-left px-2">Reserva</th></tr></thead><tbody>${ingRows}</tbody></table>
+                    <p class="text-xs text-gray-500">La <b>reserva</b> es por ingrediente y vale para todas las publicaciones que lo usan: lo que se guarda para el mostrador. Se pausa cuando no alcanza para una unidad más la reserva.</p>` : '<p class="text-sm text-gray-400">Elegí qué es para ver lo que descuenta.</p>'}
+                </section>
+
+                <section class="space-y-2">
+                    <h4 class="font-bold text-gray-800">3. Opciones y agregados de PedidosYa</h4>
+                    <p class="text-xs text-gray-500">Las opciones que el cliente elige en la app (ej. "Con queso" +$500, o Gaseosa: "Coca" / "Sprite"). Cada una puede descontar sus artículos. Al cargar un pedido las tildás.</p>
+                    ${optRows}
+                    <button onclick="peyaUI.editSet('opt-add',0,0)" class="text-sm text-purple-700">+ Agregar opción</button>
+                </section>
+
+                <section class="space-y-2">
+                    <h4 class="font-bold text-gray-800">4. Promo en PedidosYa</h4>
+                    <div class="flex gap-2 flex-wrap items-center text-sm">
+                        <select onchange="peyaUI.editSet('promo',0,0,'type',this.value)" class="border rounded-lg px-2 py-1">
+                            ${[['none', 'Sin promo'], ['pct', '% de descuento'], ['amount', '$ de descuento'], ['2x1', '2x1'], ['2da50', '2.ª unidad al 50%']].map(([k, t]) => `<option value="${k}" ${pr.type === k ? 'selected' : ''}>${t}</option>`).join('')}
+                        </select>
+                        ${pr.type === 'pct' || pr.type === 'amount' ? `<input type="number" min="0" step="any" value="${esc(pr.value)}" onchange="peyaUI.editSet('promo',0,0,'value',this.value)" class="border rounded-lg px-2 py-1 w-24" placeholder="${pr.type === 'pct' ? '%' : '$'}">` : ''}
+                        ${pr.type && pr.type !== 'none' ? `<label>a tu cargo <input type="number" min="0" max="100" step="any" value="${esc(pr.share == null ? 100 : pr.share)}" onchange="peyaUI.editSet('promo',0,0,'share',this.value)" class="border rounded-lg px-2 py-1 w-16"> %</label>
+                        <label>desde <input type="date" value="${esc(pr.from || '')}" onchange="peyaUI.editSet('promo',0,0,'from',this.value)" class="border rounded-lg px-2 py-1"></label>
+                        <label>hasta <input type="date" value="${esc(pr.to || '')}" onchange="peyaUI.editSet('promo',0,0,'to',this.value)" class="border rounded-lg px-2 py-1"></label>` : ''}
+                    </div>
+                    ${pr.type && pr.type !== 'none' ? `<p class="text-xs text-gray-500">${promoNow ? 'Vigente hoy.' : 'No está vigente hoy.'} El 2x1 cuenta como la mitad por unidad. "A tu cargo" es la parte del descuento que pagás vos (el resto lo pone PedidosYa). La promo se crea en el portal: acá es para las cuentas y para cargar el descuento en los pedidos.</p>` : ''}
+                </section>
+
+                <section class="space-y-2">
+                    <h4 class="font-bold text-gray-800">5. Precio en PedidosYa</h4>
+                    <div class="flex gap-3 flex-wrap items-center text-sm">
+                        <label>Precio en el local $ <input type="number" min="0" step="any" value="${esc(e.basePrice != null && e.basePrice !== '' ? e.basePrice : '')}" placeholder="${esc(base)}" onchange="peyaUI.editSet('top',0,0,'basePrice',this.value)" class="border rounded-lg px-2 py-1 w-28"></label>
+                        <span class="text-gray-600">Comisión hoy <b>${comm}%</b> + IVA ${iva}%${parseFloat(cfg.settings.extraPct) ? ' · +' + cfg.settings.extraPct + '% extra' : ''} → sugerido <b>$${formatMoney(sug)}</b></span>
+                    </div>
+                    <div class="flex gap-3 flex-wrap items-center text-sm">
+                        <label class="flex items-center gap-1"><input type="radio" name="peya-pf" ${e.priceFollow !== false ? 'checked' : ''} onchange="peyaUI.editSet('top',0,0,'priceFollow',true)"> Seguir el sugerido (cambia solo si cambia el precio del local o la comisión)</label>
+                        <label class="flex items-center gap-1"><input type="radio" name="peya-pf" ${e.priceFollow === false ? 'checked' : ''} onchange="peyaUI.editSet('top',0,0,'priceFollow',false)"> Precio fijo $
+                            <input type="number" min="0" step="any" value="${esc(e.targetPrice || '')}" ${e.priceFollow === false ? '' : 'disabled'} onchange="peyaUI.editSet('top',0,0,'targetPrice',this.value)" class="border rounded-lg px-2 py-1 w-28"></label>
+                    </div>
+                    <table class="w-full text-sm border rounded-xl"><thead><tr class="text-xs text-gray-500 bg-gray-50"><th class="px-2 py-1">En el local</th><th class="px-2">En PedidosYa hoy</th><th class="px-2">${e.priceFollow === false ? 'Precio fijo' : 'Sugerido'}</th></tr></thead>
+                        <tr class="align-top">${localNet}${col(portal)}${col(target, true)}</tr></table>
+                    <p class="text-xs text-gray-500">Costo de una unidad: $${formatMoney(cost)} (costo de referencia de cada ingrediente). La comisión y su IVA salen de lo que paga el cliente.</p>
+                    ${outdated ? `<label class="flex items-center gap-2 text-sm text-orange-700 font-semibold"><input type="checkbox" ${e._sendPrice ? 'checked' : ''} onchange="peyaUI.editSet('top',0,0,'_sendPrice',this.checked)"> Al guardar, mandar a cambiar el precio en PedidosYa a $${formatMoney(target)} (${cfg.settings.priceMode === 'real' ? 'modo REAL' : 'simulación'})</label>` : ''}
+                </section>
+
+                <label class="flex items-center gap-2 text-sm"><input type="checkbox" ${e.auto !== false ? 'checked' : ''} onchange="peyaUI.editSet('top',0,0,'auto',this.checked)"> Control automático (pausar/activar según stock)</label>
+                <div class="flex gap-2 justify-end sticky bottom-0 bg-white pt-2"><button onclick="peyaUI.closeEditor()" class="px-4 py-2 rounded-xl bg-gray-200">Cancelar</button>
                     <button onclick="peyaUI.saveEditor()" class="px-4 py-2 rounded-xl bg-purple-600 text-white font-semibold">Guardar enlace</button></div>
             </div>`;
+            if (keepScroll && m.firstElementChild) m.firstElementChild.scrollTop = keepScroll;
         }
-        function editLine(i, field, value) {
-            // conservar reservas tipeadas antes de re-dibujar
-            document.querySelectorAll('#peya-editor [data-reserve]').forEach(inp => { const v = parseFloat(inp.value); if (!isNaN(v)) cfg.reserves[inp.dataset.reserve] = v; });
-            if (field === 'add') editing.recipe.push({ productId: '', qty: 1 });
-            else if (field === 'remove') editing.recipe.splice(i, 1);
-            else editing.recipe[i][field] = value;
+        function editSet(kind, i, j, field, value) {
+            const e = editing;
+            if (!e) return;
+            const setQty = (r, f, v) => {
+                if (!r) return;
+                if (f === 'grams') { const p = productById(r.productId); r.qty = isWeightProd(p) ? (parseFloat(v) || 0) / p.weightPerUnit : (parseFloat(v) || 0); }
+                else if (f === 'qty') r.qty = v;
+                else if (f === 'productId') { r.productId = v; const p = productById(v); if (isWeightProd(p) && !(parseFloat(r.qty) > 0 && r.qty < 1)) r.qty = 100 / p.weightPerUnit; }
+            };
+            if (kind === 'recipe') { setQty(e.recipe[j], field, value); e.source = null; }
+            else if (kind === 'recipe-add') e.recipe.push({ productId: '', qty: 1 });
+            else if (kind === 'recipe-del') { e.recipe.splice(j, 1); e.source = null; }
+            else if (kind === 'opt') e.options[i][field] = value;
+            else if (kind === 'opt-add') e.options.push({ id: 'OPT-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), group: '', name: '', extra: 0, recipe: [] });
+            else if (kind === 'opt-del') e.options.splice(i, 1);
+            else if (kind === 'optrec') setQty(e.options[i].recipe[j], field, value);
+            else if (kind === 'optrec-add') (e.options[i].recipe = e.options[i].recipe || []).push({ productId: '', qty: 1 });
+            else if (kind === 'optrec-del') e.options[i].recipe.splice(j, 1);
+            else if (kind === 'promo') e.promo[field] = value;
+            else if (kind === 'reserve') e._reserves[field] = value;
+            else if (kind === 'top') {
+                if (field === 'priceFollow' && value === false && !(parseFloat(e.targetPrice) > 0)) e.targetPrice = suggestedPrice(e) || parseFloat(e.price) || '';
+                e[field] = value;
+            }
             renderEditor();
         }
 
+        // Lo que queda escrito en el formulario del pedido entre re-dibujos
+        const orderForm = { number: '', customer: '', discount: '', discountTouched: false };
+        function lineUnitPrice(ln) {
+            const l = cfg.listings[ln.listingId];
+            if (!l) return 0;
+            const extras = (ln.options || []).reduce((s, id) => { const o = (l.options || []).find(x => x.id === id); return s + (o ? parseFloat(o.extra) || 0 : 0); }, 0);
+            return Math.round(((parseFloat(l.price) || 0) + extras) * 100) / 100;
+        }
+        // Parte de las promos de PedidosYa que pagás vos en este pedido
+        function orderPromoShare() {
+            const comm = commissionNow(), iva = ivaPct();
+            return Math.round(orderLines.reduce((s, ln) => {
+                const l = cfg.listings[ln.listingId];
+                if (!l) return s;
+                const promo = activePromo(l);
+                if (!promo) return s;
+                return s + peyaNet(parseFloat(ln.price) || 0, comm, iva, promo, 0).myPromo * (parseFloat(ln.qty) || 0);
+            }, 0) * 100) / 100;
+        }
         function renderOrder() {
             const linked = Object.values(cfg.listings).filter(l => l.linked && !l.missing).sort((a, b) => (a.category + a.name).localeCompare(b.category + b.name, 'es'));
-            if (!orderLines.length) orderLines.push({ listingId: '', qty: 1, price: 0 });
-            const opt = sel => '<option value="">Elegí la publicación...</option>' + linked.map(l => `<option value="${esc(l.id)}" ${l.id === sel ? 'selected' : ''}>${esc(l.category)} › ${esc(l.name)}</option>`).join('');
-            const f = { lines: orderLines.filter(l => l.listingId).map(l => ({ listingId: l.listingId, qty: parseFloat(l.qty) || 0 })) };
-            const needs = peyaOrderNeeds(f.lines, cfg.listings);
+            if (!orderLines.length) orderLines.push({ listingId: '', qty: 1, price: 0, options: [] });
+            const opt = sel => '<option value="">Elegí la publicación...</option>' + linked.map(l => `<option value="${esc(l.id)}" ${l.id === sel ? 'selected' : ''}>${esc(l.category)} › ${esc(l.name)}${l.confirmed === 'paused' ? ' (pausada)' : ''}</option>`).join('');
+            const f = { lines: orderLines.filter(l => l.listingId).map(l => ({ listingId: l.listingId, qty: parseFloat(l.qty) || 0, options: l.options || [] })) };
+            const needs = peyaOrderNeeds(f.lines, cfg.listings, expand);
             const shorts = peyaShortfalls(needs, stockOf);
             const preview = Object.entries(needs).map(([id, n]) => {
+                const p = productById(id);
+                const w = isWeightProd(p);
+                const fmt = v => w ? fmtQty(Math.round(v * p.weightPerUnit)) + ' g' : fmtQty(v);
                 const have = stockOf(id);
                 const bad = n > have;
-                return `<div class="text-sm ${bad ? 'text-red-600 font-bold' : 'text-gray-700'}">${esc(productName(id))}: usa ${fmtQty(n)} · hay ${fmtQty(have)} → queda ${fmtQty(Math.max(0, have - n))}${bad ? ' · FALTAN ' + fmtQty(n - have) : ''}</div>`;
+                return `<div class="text-sm ${bad ? 'text-red-600 font-bold' : 'text-gray-700'}">${esc(productName(id))}: usa ${fmt(n)} · hay ${fmt(have)} → queda ${fmt(Math.max(0, have - n))}${bad ? ' · FALTAN ' + fmt(n - have) : ''}</div>`;
             }).join('');
-            const total = orderLines.reduce((s, l) => s + (parseFloat(l.price) || 0) * (parseFloat(l.qty) || 0), 0);
+            const subtotal = orderLines.reduce((s, l) => s + (parseFloat(l.price) || 0) * (parseFloat(l.qty) || 0), 0);
+            const promoShare = orderPromoShare();
+            if (!orderForm.discountTouched) orderForm.discount = promoShare ? String(promoShare) : '0';
+            const disc = parseFloat(orderForm.discount) || 0;
+            const comm = commissionNow(), iva = ivaPct();
+            const commission = Math.round((subtotal - disc) * comm / 100 * (1 + iva / 100) * 100) / 100;
             const recent = peyaSales().slice().sort((a, b) => b.timestamp - a.timestamp).slice(0, 30);
             return `<div class="grid lg:grid-cols-2 gap-4">
                 <div class="bg-white rounded-2xl shadow-sm p-4 space-y-3">
                     <h3 class="font-bold text-gray-800">Cargar pedido de PedidosYa</h3>
                     <div class="flex gap-2">
-                        <input id="peya-order-number" placeholder="Número de pedido" class="border rounded-lg px-3 py-2 w-1/2 text-lg">
-                        <input id="peya-order-customer" placeholder="Nombre del cliente" class="border rounded-lg px-3 py-2 w-1/2 text-lg">
+                        <input id="peya-order-number" value="${esc(orderForm.number)}" oninput="peyaUI.orderForm('number',this.value)" placeholder="Número de pedido" class="border rounded-lg px-3 py-2 w-1/2 text-lg">
+                        <input id="peya-order-customer" value="${esc(orderForm.customer)}" oninput="peyaUI.orderForm('customer',this.value)" placeholder="Nombre del cliente" class="border rounded-lg px-3 py-2 w-1/2 text-lg">
                     </div>
-                    ${orderLines.map((l, i) => `<div class="flex gap-2 items-center flex-wrap">
-                        <select onchange="peyaUI.orderLine(${i},'listingId',this.value)" class="border rounded-lg px-2 py-1 flex-1 min-w-[200px]">${opt(l.listingId)}</select>
-                        <input type="number" min="1" step="1" value="${esc(l.qty)}" onchange="peyaUI.orderLine(${i},'qty',this.value)" class="border rounded-lg px-2 py-1 w-16" title="Cantidad">
-                        <input type="number" min="0" step="any" value="${esc(l.price)}" onchange="peyaUI.orderLine(${i},'price',this.value)" class="border rounded-lg px-2 py-1 w-24" title="Precio unitario">
-                        <button onclick="peyaUI.orderLine(${i},'remove')" class="text-red-500">✕</button></div>`).join('')}
+                    ${orderLines.map((ln, i) => {
+                        const l = cfg.listings[ln.listingId];
+                        const opts = l && Array.isArray(l.options) ? l.options : [];
+                        const promo = l ? activePromo(l) : null;
+                        return `<div class="border rounded-xl p-2 space-y-2">
+                        <div class="flex gap-2 items-center flex-wrap">
+                            <select onchange="peyaUI.orderLine(${i},'listingId',this.value)" class="border rounded-lg px-2 py-1 flex-1 min-w-[200px]">${opt(ln.listingId)}</select>
+                            <input type="number" min="1" step="1" value="${esc(ln.qty)}" onchange="peyaUI.orderLine(${i},'qty',this.value)" class="border rounded-lg px-2 py-1 w-16" title="Cantidad">
+                            <input type="number" min="0" step="any" value="${esc(ln.price)}" onchange="peyaUI.orderLine(${i},'price',this.value)" class="border rounded-lg px-2 py-1 w-24" title="Precio unitario (con opciones)">
+                            <button onclick="peyaUI.orderLine(${i},'remove')" class="text-red-500">✕</button></div>
+                        ${opts.length ? `<div class="flex flex-wrap gap-2 text-sm">${opts.map(o => `<label class="flex items-center gap-1 px-2 py-1 rounded-lg border ${(ln.options || []).includes(o.id) ? 'bg-purple-50 border-purple-400' : 'border-gray-200'}">
+                            <input type="checkbox" ${(ln.options || []).includes(o.id) ? 'checked' : ''} onchange="peyaUI.orderLine(${i},'option','${esc(o.id)}')">${o.group ? esc(o.group) + ': ' : ''}${esc(o.name)}${o.extra ? ' +$' + formatMoney(o.extra) : ''}</label>`).join('')}</div>` : ''}
+                        ${promo ? `<div class="text-xs text-pink-700">Promo vigente: ${promo.type === 'pct' ? promo.value + '%' : promo.type === 'amount' ? '$' + formatMoney(promo.value) : promo.type === '2x1' ? '2x1' : '2.ª al 50%'} (${promo.share == null ? 100 : promo.share}% a tu cargo)</div>` : ''}
+                        </div>`;
+                    }).join('')}
                     <button onclick="peyaUI.orderLine(-1,'add')" class="text-sm text-purple-700">+ Agregar publicación</button>
-                    <label class="block text-sm">Descuento / promo a mi cargo ($) <input id="peya-order-discount" type="number" min="0" step="any" value="0" class="border rounded-lg px-2 py-1 w-28"></label>
-                    <div class="font-bold">Total: $${formatMoney(total)}</div>
+                    <label class="block text-sm">Descuento / promo a mi cargo ($) <input id="peya-order-discount" type="number" min="0" step="any" value="${esc(orderForm.discount)}" oninput="peyaUI.orderForm('discount',this.value)" class="border rounded-lg px-2 py-1 w-28">
+                        ${promoShare ? `<span class="text-xs text-gray-500">calculado de las promos: $${formatMoney(promoShare)}${orderForm.discountTouched ? ` <button onclick="peyaUI.orderForm('resetDiscount')" class="underline">usar</button>` : ''}</span>` : ''}</label>
+                    <div class="text-sm text-gray-600">Subtotal $${formatMoney(subtotal)}${disc ? ' − promo a tu cargo $' + formatMoney(disc) : ''} · comisión estimada (${comm}% + IVA) $${formatMoney(commission)}</div>
+                    <div class="font-bold">Total: $${formatMoney(Math.max(0, subtotal - disc))} · te queda ~$${formatMoney(Math.max(0, subtotal - disc - commission))}</div>
                     ${preview ? `<div class="rounded-xl p-3 ${shorts.length ? 'bg-red-50 border-2 border-red-400' : 'bg-gray-50'}">${shorts.length ? '<div class="font-bold text-red-700 mb-1">🚨 No alcanza el stock</div>' : ''}${preview}</div>` : ''}
                     <button onclick="peyaUI.submitOrder()" class="w-full py-3 rounded-xl bg-[#fa0050] text-white font-bold">Cargar pedido</button>
                 </div>
@@ -40487,22 +40960,25 @@ RESULTADOS:
                 </div></div>`;
         }
         function orderLine(i, field, value) {
-            const num = document.getElementById('peya-order-number');
-            const keepNum = num ? num.value : '';
-            const disc = document.getElementById('peya-order-discount');
-            const keepDisc = disc ? disc.value : '0';
-            const cust = document.getElementById('peya-order-customer');
-            const keepCust = cust ? cust.value : '';
-            if (field === 'add') orderLines.push({ listingId: '', qty: 1, price: 0 });
+            if (field === 'add') orderLines.push({ listingId: '', qty: 1, price: 0, options: [] });
             else if (field === 'remove') orderLines.splice(i, 1);
             else {
-                orderLines[i][field] = value;
-                if (field === 'listingId' && cfg.listings[value]) orderLines[i].price = cfg.listings[value].price || 0;
+                const ln = orderLines[i];
+                if (field === 'option') {
+                    ln.options = ln.options || [];
+                    ln.options = ln.options.includes(value) ? ln.options.filter(x => x !== value) : ln.options.concat(value);
+                    ln.price = lineUnitPrice(ln);
+                } else {
+                    ln[field] = value;
+                    if (field === 'listingId') { ln.options = []; ln.price = lineUnitPrice(ln); }
+                }
             }
             render();
-            document.getElementById('peya-order-number').value = keepNum;
-            document.getElementById('peya-order-discount').value = keepDisc;
-            document.getElementById('peya-order-customer').value = keepCust;
+        }
+        function setOrderForm(field, value) {
+            if (field === 'resetDiscount') { orderForm.discountTouched = false; render(); return; }
+            orderForm[field] = value;
+            if (field === 'discount') orderForm.discountTouched = true;
         }
 
         function renderMovementsBasic() {
@@ -40511,7 +40987,7 @@ RESULTADOS:
                 <h3 class="font-bold mb-2">Pausas y activaciones</h3>
                 ${evs.length ? evs.map(e => `<div class="border-t py-1 text-sm flex flex-wrap gap-2">
                     <span class="text-gray-500 w-36">${new Date(e.at).toLocaleString('es-AR')}</span>
-                    <b>${e.type === 'pause' ? 'Pausar' : e.type === 'activate' ? 'Activar' : esc(e.type)}</b>
+                    <b>${e.type === 'pause' ? 'Pausar' : e.type === 'activate' ? 'Activar' : e.type === 'price' ? 'Precio' : esc(e.type)}</b>
                     <span>${esc(e.category)} › ${esc(e.name)}</span>
                     <span class="text-gray-500">${e.by === 'manual' ? 'a mano' : 'automático'}</span>
                     <span class="${e.result === 'ok' ? 'text-green-600' : e.result === 'error' ? 'text-red-600' : 'text-gray-500'}">${esc(e.result)}</span>
@@ -40522,9 +40998,9 @@ RESULTADOS:
         window.peyaUI = {
             tab(k) { tab = k; render(); },
             setAuto, setMode, toggle: toggleListing, cancelPending,
-            edit: openEditor, closeEditor, saveEditor, editLine,
-            editAuto(v) { editing.auto = !!v; },
-            addManual, submitOrder, voidOrder, orderLine,
+            edit: openEditor, closeEditor, saveEditor,
+            addManual, submitOrder, voidOrder, orderLine, orderForm: setOrderForm,
+            editSet, fillFrom, requestPrice: (id) => requestPrice(id), cancelPrice, updateAllPrices, setPriceSetting,
             fetchPortal() {
                 if (!extOn()) { showNotification('La extensión no está conectada (abrí la página puente en Chrome con el portal)', 'warning', 7000); return; }
                 // La página puente escucha este pedido y le dice a la extensión que lea el portal
@@ -40534,7 +41010,7 @@ RESULTADOS:
             render
         };
         // Para las pruebas
-        window.peyaCore = { peyaListingId, peyaEvaluate, peyaPlan, peyaStatus, peyaOrderNeeds, peyaShortfalls, peyaCommissionPct, peyaAllocate };
+        window.peyaCore = { peyaListingId, peyaEvaluate, peyaPlan, peyaStatus, peyaOrderNeeds, peyaShortfalls, peyaCommissionPct, peyaAllocate, peyaExpandRecipe, peyaLineRecipe, peyaCanMake, peyaSuggestPrice, peyaNet, peyaPromoOff, peyaPromoActive };
 
         window.addEventListener('load', () => { startListener(); });
     })();

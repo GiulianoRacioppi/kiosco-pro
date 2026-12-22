@@ -9,6 +9,8 @@ const GAP_MS = 10000;          // 10 s entre cambios (o lecturas de simulación)
 let puente = null;             // puerto con la página puente
 let queue = [];                // última cola recibida
 let mode = 'simulacion';
+let priceMode = 'simulacion';  // los precios tienen su propio modo
+const isReal = x => (x.action === 'price' ? priceMode : mode) === 'real';
 let busy = false;
 let lastAction = 0;
 const done = new Set();        // órdenes ya resueltas en esta sesión (listingId:pendingAt)
@@ -33,11 +35,19 @@ async function onPuenteMessage(m) {
   if (m.type === 'queue') {
     queue = Array.isArray(m.items) ? m.items : [];
     mode = m.mode === 'real' ? 'real' : 'simulacion';
+    priceMode = m.priceMode === 'real' ? 'real' : 'simulacion';
     process();
   } else if (m.type === 'testApply') {
     await testApply(m);
   } else if (m.type === 'fetch') {
     await fetchCatalog();
+  } else if (m.type === 'priceDiag') {
+    const tab = await portalTab();
+    if (!tab) return status('✖ No pude abrir el portal de PedidosYa.');
+    status('Abriendo la edición de "' + m.name + '" para mirarla (no guarda nada)…');
+    const r = await ask(tab.id, { type: 'priceDiag', category: m.category, name: m.name, price: m.price }, 90000);
+    if (r && r.text) send({ type: 'diag', price: true, text: r.text });
+    else status('✖ ' + ((r && r.error) || 'El portal no respondió: recargá la pestaña del portal.'));
   } else if (m.type === 'diag') {
     const tab = await portalTab();
     if (!tab) return status('✖ No encontré una pestaña del portal de PedidosYa abierta.');
@@ -47,10 +57,37 @@ async function onPuenteMessage(m) {
   }
 }
 
+const MENU_URL = 'https://portal-app.pedidosya.com/menu-management-v2';
+let openedTabId = null;        // pestaña del portal que abrió la extensión
+
+// Busca la pestaña del portal en Menú. Si no hay ninguna del portal, la abre sola (en segundo
+// plano); si hay una del portal en otra página, la lleva a Menú. Así no hace falta dejarla abierta a mano.
+// También le pide a Chrome que no la duerma (el ahorro de memoria descarta pestañas inactivas).
 async function portalTab() {
   const tabs = await chrome.tabs.query({ url: PORTAL });
-  if (!tabs.length) return null;
-  return tabs.find(t => /menu-management/.test(t.url || '')) || tabs[0];
+  let tab = tabs.find(t => /menu-management/.test(t.url || ''));
+  if (!tab && tabs.length) {
+    tab = tabs[0];
+    status('Llevando la pestaña del portal a Menú…');
+    try { await chrome.tabs.update(tab.id, { url: MENU_URL }); } catch (_) { return null; }
+    await waitTabComplete(tab.id, 30000);
+    await new Promise(r => setTimeout(r, 4000));
+  }
+  if (!tab && openedTabId !== null) {
+    // La que abrí antes sigue abierta pero fuera del portal (ej. pantalla de inicio de sesión): no abro otra
+    const prev = await chrome.tabs.get(openedTabId).catch(() => null);
+    if (prev) { status('✖ La pestaña de PedidosYa pide iniciar sesión: entrá con tu usuario en esa pestaña.'); return null; }
+    openedTabId = null;
+  }
+  if (!tab) {
+    status('Abriendo el portal de PedidosYa en Menú…');
+    try { tab = await chrome.tabs.create({ url: MENU_URL, active: false }); } catch (_) { return null; }
+    openedTabId = tab.id;
+    await waitTabComplete(tab.id, 30000);
+    await new Promise(r => setTimeout(r, 4000));
+  }
+  try { await chrome.tabs.update(tab.id, { autoDiscardable: false }); } catch (_) {}
+  return tab;
 }
 
 // Si la pestaña del portal se abrió antes de instalar o recargar la extensión, no tiene
@@ -94,14 +131,15 @@ async function process() {
   busy = true;
   try {
     while (true) {
-      const item = queue.find(x => !done.has(x.listingId + ':' + x.pendingAt) && (mode === 'real' || !x.simulated));
+      const item = queue.find(x => !done.has(x.action + x.listingId + ':' + x.pendingAt) && (isReal(x) || !x.simulated));
       if (!item) break;
-      if (mode === 'real') {
+      const doneKey = item.action + item.listingId + ':' + item.pendingAt;
+      if (isReal(item)) {
         // Modo real: mismo mecanismo que la prueba a mano (un producto, 10 s entre cambios, 20 por hora, verificación)
         const r = await applyOne(item);
         if (r.retryLater) { status(r.detail + ' · queda pendiente'); break; }
-        done.add(item.listingId + ':' + item.pendingAt); // no se reintenta: si falló, queda en Error
-        send({ type: 'result', listingId: item.listingId, pendingAt: item.pendingAt, simulated: false, ok: r.ok, state: r.state || null, detail: r.detail });
+        done.add(doneKey); // no se reintenta: si falló, queda en Error
+        send({ type: 'result', action: item.action, listingId: item.listingId, pendingAt: item.pendingAt, simulated: false, ok: r.ok, state: r.state || null, price: r.price || null, detail: r.detail });
         if (!r.ok) alertPuente('"' + item.category + ' › ' + item.name + '": ' + r.detail, { name: item.name, category: item.category });
         continue;
       }
@@ -109,10 +147,18 @@ async function process() {
       if (wait > 0) await new Promise(r => setTimeout(r, wait));
       lastAction = Date.now();
       const tab = await portalTab();
-      if (!tab) { status('Hay cambios en cola pero el portal no está abierto.'); break; }
+      if (!tab) { status('Hay cambios en cola pero no pude abrir el portal (¿pide iniciar sesión?).'); break; }
       const r = await ask(tab.id, { type: 'locate', category: item.category, name: item.name });
-      done.add(item.listingId + ':' + item.pendingAt);
+      done.add(doneKey);
       let detail;
+      if (item.action === 'price') {
+        detail = !r.ok ? 'NO SE TOCARÍA: ' + r.error
+          : 'Cambiaría el precio de "' + item.name + '" a $' + item.price + ' (hoy en el portal: $' + (r.price != null ? r.price : '?') + ')' +
+            (r.price != null && Math.abs(r.price - item.price) < 0.5 ? ' · ya está así en el portal' : '');
+        if (!r.ok) alertPuente('"' + item.category + ' › ' + item.name + '": ' + r.error + '. No se toca.', { name: item.name, category: item.category });
+        send({ type: 'result', action: 'price', listingId: item.listingId, pendingAt: item.pendingAt, simulated: true, ok: !!r.ok, detail });
+        continue;
+      }
       if (!r.ok) {
         detail = 'NO SE TOCARÍA: ' + r.error;
         alertPuente('"' + item.category + ' › ' + item.name + '": ' + r.error + '. No se toca.', { name: item.name, category: item.category });
@@ -150,8 +196,32 @@ function waitTabComplete(tabId, ms) {
 
 async function testApply(m) {
   const r = await applyOne(m);
-  send({ type: 'testResult', listingId: m.listingId, action: m.action, ok: r.ok, detail: r.detail, state: r.state || null });
+  send({ type: 'testResult', listingId: m.listingId, action: m.action, ok: r.ok, detail: r.detail, state: r.state || null, price: r.price || null });
   if (!r.ok) alertPuente('Prueba real: ' + r.detail, { name: m.name, category: m.category });
+}
+
+// Cambia el precio de UN producto y lo verifica volviendo a Menú y leyéndolo.
+// Se llama desde applyOne (mismos límites: 10 s entre cambios, 20 por hora).
+async function applyPrice(tab, m) {
+  const want = Math.round((parseFloat(m.price) || 0) * 100) / 100;
+  if (!(want > 0)) return { ok: false, detail: 'Precio inválido' };
+  // Freno: no más del doble ni menos de la mitad del precio actual (evita un error de tipeo)
+  const from = parseFloat(m.from) || 0;
+  if (from > 0 && (want > from * 2 || want < from / 2)) return { ok: false, detail: 'El precio nuevo ($' + want + ') es más del doble o menos de la mitad del actual ($' + from + '): no lo cambio solo. Cambialo a mano o probalo desde la página puente.' };
+  status('Cambiando el precio de "' + m.name + '" a $' + want + '…');
+  const r = await ask(tab.id, { type: 'setPrice', category: m.category, name: m.name, price: want }, 90000);
+  if (!r.ok) return { ok: false, detail: r.error || 'falló' };
+  if (r.already) return { ok: true, detail: 'Ya estaba a $' + want + ' en el portal: no toqué nada', price: want };
+  await chrome.storage.local.set({ changes: (await changeLog()).concat(Date.now()) });
+  status('Hecho. Volviendo a Menú para verificar el precio…');
+  try { await chrome.tabs.update(tab.id, { url: MENU_URL }); } catch (_) { await chrome.tabs.reload(tab.id); }
+  await waitTabComplete(tab.id, 30000);
+  await new Promise(r2 => setTimeout(r2, 4000));
+  let v = await ask(tab.id, { type: 'locate', category: m.category, name: m.name }, 60000);
+  if (!v.ok) { await new Promise(r2 => setTimeout(r2, 4000)); v = await ask(tab.id, { type: 'locate', category: m.category, name: m.name }, 60000); }
+  if (!v.ok) return { ok: false, detail: 'Escribí el precio pero no pude verificarlo: ' + v.error };
+  if (v.price == null || Math.abs(v.price - want) >= 0.5) return { ok: false, detail: 'Después de guardar, el portal muestra $' + v.price + ' para "' + m.name + '" (esperaba $' + want + '). No reintento.', price: v.price };
+  return { ok: true, detail: 'Precio cambiado a $' + want + ' y verificado en el portal', price: want };
 }
 
 // Cambia UN producto en el portal y lo verifica recargando. Devuelve { ok, detail, state, retryLater }.
@@ -168,6 +238,7 @@ async function applyOne(m) {
     if (wait > 0) { status('Esperando ' + Math.ceil(wait / 1000) + ' s entre cambios…'); await new Promise(r => setTimeout(r, wait)); }
     const tab = await portalTab();
     if (!tab) return later('No encontré la pestaña del portal abierta');
+    if (m.action === 'price') return await applyPrice(tab, m);
     const verbo = m.action === 'pause' ? 'Pausando' : 'Activando';
     status(verbo + ' "' + m.name + '" en ' + m.category + '…');
     const r = await ask(tab.id, { type: 'apply', category: m.category, name: m.name, action: m.action }, 60000);

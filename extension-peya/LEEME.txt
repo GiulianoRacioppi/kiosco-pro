@@ -23,14 +23,26 @@ Usar
 ----
 1. En Chrome, pestaña 1: https://giulianoracioppi.github.io/kiosco-pro/peya-puente.html
    Arriba tiene que decir "Firebase conectado" y "Extensión conectada".
-2. Pestaña 2: el portal de PedidosYa, en Menú (portal-app.pedidosya.com/menu-management-v2),
-   con la sesión iniciada.
+2. El portal de PedidosYa en Menú (portal-app.pedidosya.com/menu-management-v2): desde la 0.5.1
+   la extensión lo abre sola en otra pestaña cuando lo necesita (o lleva a Menú la pestaña del
+   portal que ya esté abierta). La sesión de PedidosYa tiene que estar iniciada en ese Chrome:
+   si pide iniciar sesión, entrá con tu usuario en esa pestaña.
 3. En Kiosco Pro → PedidosYa, arriba tiene que decir "● Extensión conectada" (puede tardar 30 s).
 4. "Traer productos de PedidosYa" (en Kiosco Pro o en la página puente): la extensión
    recorre las categorías del portal, solo leyendo, y carga la lista en Kiosco Pro.
    Mientras lee, no toques la pestaña del portal.
 5. Enlazá las publicaciones (recetas) en Kiosco Pro y prendé "Automático".
    Las órdenes aparecen como "Simulado: pausaría…" con el detalle de qué haría.
+
+Precios (desde la 0.6)
+----------------------
+- Kiosco Pro calcula el precio para PedidosYa (precio del local + comisión e IVA, redondeado) y
+  manda a cambiar los desactualizados. Los precios tienen su propio modo (simulación / REAL).
+- En modo real la extensión abre la edición del producto, busca UN solo campo con el precio actual,
+  escribe el nuevo, toca UN solo "Guardar" y verifica volviendo a Menú. Si algo no coincide,
+  cancela sin guardar. Nunca cambia más del doble ni menos de la mitad del precio actual.
+- ANTES de prenderlo: en la página puente, "Prueba real con UN producto" → precio nuevo →
+  "Cambiar precio en el portal". Si falla, tocá "Diagnóstico de precio (copiar)" y pegáselo a Claude.
 
 Si algo no anda
 ---------------

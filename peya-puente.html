@@ -37,7 +37,7 @@
   <section class="card">
     <h2>Cómo se usa</h2>
     <ol class="muted" style="font-size:13px;line-height:1.6">
-      <li>Dejá abierta esta página y, en otra pestaña del mismo Chrome, el portal de PedidosYa en <code>Menú</code>.</li>
+      <li>Dejá abierta esta página. La extensión abre sola el portal de PedidosYa en <code>Menú</code> cuando lo necesita (la sesión tiene que estar iniciada en este Chrome).</li>
       <li>La extensión "Kiosco Pro – PedidosYa" tiene que estar instalada y prendida.</li>
       <li>Kiosco Pro (la app de escritorio) decide qué pausar o activar; esta página se lo pasa a la extensión y anota lo que el portal confirmó.</li>
     </ol>
@@ -59,6 +59,11 @@
       <select id="test-listing" style="font:inherit;padding:8px;border-radius:10px;border:1px solid #ccc;min-width:320px"></select>
       <button class="primary" onclick="testApply('pause')">Pausar en el portal</button>
       <button class="ghost" onclick="testApply('activate')">Activar en el portal</button>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px">
+      <label class="muted">Precio nuevo $ <input id="test-price" type="number" min="0" step="any" style="font:inherit;padding:6px;border-radius:10px;border:1px solid #ccc;width:120px"></label>
+      <button class="primary" onclick="testApply('price')">Cambiar precio en el portal</button>
+      <button class="ghost" onclick="requestPriceDiag()">Diagnóstico de precio (copiar)</button>
     </div>
     <p id="test-msg" class="muted"></p>
   </section>
@@ -157,11 +162,15 @@ function queue() {
   return Object.values(cfg.listings || {}).filter(l => l.pending && l.linked && !l.missing)
     .sort((a, b) => rank(a) - rank(b) || a.pending.at - b.pending.at)
     .map(l => ({ listingId: l.id, category: l.category, name: l.name, action: l.pending.action, by: l.pending.by, pendingAt: l.pending.at,
-      simulated: !!(l.simulated && l.simulated.at === l.pending.at) }));
+      simulated: !!(l.simulated && l.simulated.at === l.pending.at) }))
+    .concat(Object.values(cfg.listings || {}).filter(l => l.pricePending && l.linked && !l.missing)
+      .sort((a, b) => a.pricePending.at - b.pricePending.at)
+      .map(l => ({ listingId: l.id, category: l.category, name: l.name, action: 'price', price: l.pricePending.price, from: l.price, by: l.pricePending.by,
+        pendingAt: l.pricePending.at, simulated: !!(l.priceSimulated && l.priceSimulated.at === l.pricePending.at) })));
 }
 function sendQueue() {
   if (!cfg) return;
-  toExt({ type: 'queue', items: queue(), mode: (cfg.settings && cfg.settings.mode) || 'simulacion' });
+  toExt({ type: 'queue', items: queue(), mode: (cfg.settings && cfg.settings.mode) || 'simulacion', priceMode: (cfg.settings && cfg.settings.priceMode) || 'simulacion' });
 }
 setInterval(sendQueue, 15000);
 
@@ -176,7 +185,7 @@ window.addEventListener('message', async ev => {
   else if (m.type === 'result') await onResult(m);
   else if (m.type === 'catalog') await onCatalog(m.items || [], m.warnings || [], !!m.partial);
   else if (m.type === 'alert') { showAlert(m.text); addEvent({ type: 'alerta', name: m.name || '', category: m.category || '', by: 'auto', result: 'error', detail: m.text }); }
-  else if (m.type === 'diag') { await copyText(m.text); $('action-msg').textContent = '✔ Diagnóstico copiado (' + m.text.length + ' caracteres). Pegalo en el chat con Claude.'; }
+  else if (m.type === 'diag') { await copyText(m.text); $(m.price ? 'test-msg' : 'action-msg').textContent = '✔ Diagnóstico' + (m.price ? ' de precio' : '') + ' copiado (' + m.text.length + ' caracteres). Pegalo en el chat con Claude.'; }
   else if (m.type === 'status') { $('action-msg').textContent = m.text; if (testing) $('test-msg').textContent = m.text; }
   else if (m.type === 'testResult') await onTestResult(m);
 });
@@ -188,6 +197,7 @@ toExt({ type: 'ping' });
 
 // Resultado de una orden (simulada o real)
 async function onResult(r) {
+  if (r.action === 'price') return onPriceResult(r);
   const l = cfg && cfg.listings && cfg.listings[r.listingId];
   if (!l || !l.pending || l.pending.at !== r.pendingAt) return; // ya no es la orden vigente
   if (r.simulated) {
@@ -212,6 +222,27 @@ async function onResult(r) {
   await update(fields);
   await addEvent({ type: l.pending.action, listingId: l.id, name: l.name, category: l.category, by: l.pending.by, result: r.ok ? 'ok' : 'error', detail: r.detail || '' });
   if (!r.ok) showAlert('No se pudo ' + (l.pending.action === 'pause' ? 'pausar' : 'activar') + ' "' + l.name + '": ' + (r.detail || ''));
+}
+
+// Resultado de un cambio de precio (simulado o real). Si falla, no se reintenta solo.
+async function onPriceResult(r) {
+  const l = cfg && cfg.listings && cfg.listings[r.listingId];
+  if (!l || !l.pricePending || l.pricePending.at !== r.pendingAt) return;
+  const P = 'listings.' + l.id + '.';
+  if (r.simulated) {
+    const key = 'P' + r.listingId + ':' + r.pendingAt;
+    if (simulatedSent.has(key)) return;
+    simulatedSent.add(key);
+    await update({ [P + 'priceSimulated']: { at: r.pendingAt, detail: r.detail || '' } });
+    await addEvent({ type: 'price', listingId: l.id, name: l.name, category: l.category, by: l.pricePending.by, result: 'simulado', detail: r.detail || '' });
+    return;
+  }
+  const f = { [P + 'pricePending']: null, [P + 'priceSimulated']: null };
+  if (r.ok) { f[P + 'price'] = r.price; f[P + 'priceError'] = null; f[P + 'priceErrorFor'] = null; }
+  else { f[P + 'priceError'] = r.detail || 'El portal no confirmó el precio'; f[P + 'priceErrorFor'] = l.pricePending.price; }
+  await update(f);
+  await addEvent({ type: 'price', listingId: l.id, name: l.name, category: l.category, by: l.pricePending.by, result: r.ok ? 'ok' : 'error', detail: r.detail || '' });
+  if (!r.ok) showAlert('No se pudo cambiar el precio de "' + l.name + '": ' + (r.detail || ''));
 }
 
 // Lista leída del portal: nuevas o renombradas quedan "sin enlazar"; las que no
@@ -260,17 +291,31 @@ window.testApply = action => {
   if (Date.now() - extAlive > 60000) { $('test-msg').textContent = '✖ La extensión no está conectada.'; return; }
   const l = cfg && cfg.listings && cfg.listings[$('test-listing').value];
   if (!l) { $('test-msg').textContent = 'Elegí una publicación.'; return; }
-  const verbo = action === 'pause' ? 'PAUSAR' : 'ACTIVAR';
-  if (!confirm('¿' + verbo + ' de verdad "' + l.name + '" (' + l.category + ') en el portal de PedidosYa?')) return;
+  let price = null;
+  if (action === 'price') {
+    price = parseFloat(String($('test-price').value).replace(',', '.'));
+    if (!(price > 0)) { $('test-msg').textContent = 'Poné el precio nuevo.'; return; }
+    if (!confirm('¿Cambiar de verdad el precio de "' + l.name + '" (' + l.category + ') de $' + (l.price || 0) + ' a $' + price + ' en el portal de PedidosYa?')) return;
+  } else {
+    const verbo = action === 'pause' ? 'PAUSAR' : 'ACTIVAR';
+    if (!confirm('¿' + verbo + ' de verdad "' + l.name + '" (' + l.category + ') en el portal de PedidosYa?')) return;
+  }
   testing = true;
   $('test-msg').textContent = 'Enviando a la extensión… (mirá la pestaña del portal)';
-  toExt({ type: 'testApply', listingId: l.id, category: l.category, name: l.name, action });
+  toExt({ type: 'testApply', listingId: l.id, category: l.category, name: l.name, action, price, from: l.price });
 };
 async function onTestResult(r) {
   testing = false;
   $('test-msg').textContent = (r.ok ? '✔ ' : '✖ ') + r.detail;
   const l = cfg && cfg.listings && cfg.listings[r.listingId];
   if (!l) return;
+  if (r.action === 'price') {
+    const fp = { ['listings.' + l.id + '.priceError']: r.ok ? null : r.detail };
+    if (r.ok && r.price > 0) fp['listings.' + l.id + '.price'] = r.price;
+    await update(fp);
+    await addEvent({ type: 'price', listingId: l.id, name: l.name, category: l.category, by: 'manual', result: r.ok ? 'ok' : 'error', detail: 'Prueba real de precio: ' + r.detail });
+    return;
+  }
   const f = {};
   if (r.state) {
     f['listings.' + l.id + '.confirmed'] = r.state;
@@ -288,6 +333,13 @@ window.requestFetch = () => {
   if (Date.now() - extAlive > 60000) { $('action-msg').textContent = '✖ La extensión no está conectada.'; return; }
   $('action-msg').textContent = 'Leyendo el portal… (no cambies de pestaña en el portal mientras tanto)';
   toExt({ type: 'fetch' });
+};
+window.requestPriceDiag = () => {
+  if (Date.now() - extAlive > 60000) { $('test-msg').textContent = '✖ La extensión no está conectada.'; return; }
+  const l = cfg && cfg.listings && cfg.listings[$('test-listing').value];
+  if (!l) { $('test-msg').textContent = 'Elegí una publicación.'; return; }
+  $('test-msg').textContent = 'Abriendo la edición de "' + l.name + '" para mirarla (no guarda nada)…';
+  toExt({ type: 'priceDiag', category: l.category, name: l.name, price: l.price });
 };
 window.requestDiag = () => {
   if (Date.now() - extAlive > 60000) { $('action-msg').textContent = '✖ La extensión no está conectada.'; return; }
@@ -327,7 +379,7 @@ function render() {
   $('st-mode').className = 'pill ' + (mode === 'real' ? 'bad' : 'warn');
   const q = queue();
   $('q-count').textContent = q.length ? '(' + q.length + ')' : '';
-  $('queue').innerHTML = q.length ? q.map(x => `<div class="row"><b>${x.action === 'pause' ? 'Pausar' : 'Activar'}</b>
+  $('queue').innerHTML = q.length ? q.map(x => `<div class="row"><b>${x.action === 'pause' ? 'Pausar' : x.action === 'price' ? 'Precio $' + x.price : 'Activar'}</b>
       <span>${esc(x.category)} › ${esc(x.name)}</span><span class="muted">${x.by === 'manual' ? 'a mano' : 'automático'}${x.simulated ? ' · simulado' : ''}</span></div>`).join('')
     : '<p class="muted">No hay cambios pendientes.</p>';
   const evs = (cfg.events || []).slice(-40).reverse();

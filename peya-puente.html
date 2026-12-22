@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Puente PedidosYa · Kiosco Pro</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "Segoe UI", Arial, sans-serif; background: #f4f3f8; color: #1f2937; }
+  header { background: #fa0050; color: #fff; padding: 12px 18px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  header b { font-size: 18px; }
+  .pill { padding: 3px 10px; border-radius: 999px; font-size: 13px; font-weight: 700; background: rgba(255,255,255,.25); }
+  .ok { background: #16a34a; } .bad { background: #111; } .warn { background: #f59e0b; }
+  main { padding: 16px; display: grid; gap: 14px; grid-template-columns: 1fr 1fr; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  .card { background: #fff; border-radius: 14px; padding: 14px; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+  h2 { font-size: 15px; margin: 0 0 8px; }
+  button { font: inherit; cursor: pointer; border: 0; border-radius: 10px; padding: 8px 14px; font-weight: 600; }
+  .primary { background: #fa0050; color: #fff; } .ghost { background: #e5e7eb; }
+  .row { border-top: 1px solid #eee; padding: 6px 0; font-size: 13px; display: flex; gap: 8px; flex-wrap: wrap; }
+  .muted { color: #6b7280; font-size: 12px; }
+  #alert { display: none; background: #dc2626; color: #fff; padding: 14px 18px; font-weight: 700; font-size: 16px; }
+  #alert button { background: #fff; color: #dc2626; margin-left: 12px; }
+  code { background: #f3f4f6; padding: 1px 5px; border-radius: 5px; }
+</style>
+</head>
+<body>
+<header>
+  <b>Puente PedidosYa</b>
+  <span id="st-fb" class="pill">Firebase…</span>
+  <span id="st-ext" class="pill bad">Extensión: no detectada</span>
+  <span id="st-mode" class="pill">—</span>
+</header>
+<div id="alert"><span id="alert-text"></span><button onclick="clearAlert()">Entendido</button></div>
+<main>
+  <section class="card">
+    <h2>Cómo se usa</h2>
+    <ol class="muted" style="font-size:13px;line-height:1.6">
+      <li>Dejá abierta esta página y, en otra pestaña del mismo Chrome, el portal de PedidosYa en <code>Menú</code>.</li>
+      <li>La extensión "Kiosco Pro – PedidosYa" tiene que estar instalada y prendida.</li>
+      <li>Kiosco Pro (la app de escritorio) decide qué pausar o activar; esta página se lo pasa a la extensión y anota lo que el portal confirmó.</li>
+    </ol>
+    <p class="muted">Esta página no guarda nada en el navegador: solo lee y escribe el documento de PedidosYa en Firebase.</p>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button class="primary" onclick="requestFetch()">Traer productos de PedidosYa</button>
+      <button class="ghost" onclick="requestDiag()">Diagnóstico (copiar)</button>
+    </div>
+    <p id="action-msg" class="muted"></p>
+  </section>
+  <section class="card">
+    <h2>Cola de cambios <span id="q-count" class="muted"></span></h2>
+    <div id="queue"></div>
+  </section>
+  <section class="card" style="grid-column:1/-1;border:2px solid #fa0050">
+    <h2>Prueba real con UN producto</h2>
+    <p class="muted">Toca de verdad el interruptor en el portal (y la ventana "Hasta que lo vuelva a activar" al pausar). Después recarga el portal y verifica. El automático sigue en simulación.</p>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+      <select id="test-listing" style="font:inherit;padding:8px;border-radius:10px;border:1px solid #ccc;min-width:320px"></select>
+      <button class="primary" onclick="testApply('pause')">Pausar en el portal</button>
+      <button class="ghost" onclick="testApply('activate')">Activar en el portal</button>
+    </div>
+    <p id="test-msg" class="muted"></p>
+  </section>
+  <section class="card" style="grid-column:1/-1">
+    <h2>Últimos movimientos</h2>
+    <div id="events"></div>
+  </section>
+</main>
+
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/12.9.0/firebase-app.js";
+import { getFirestore, doc, onSnapshot, updateDoc, setDoc, arrayUnion } from "https://www.gstatic.com/firebasejs/12.9.0/firebase-firestore.js";
+
+const app = initializeApp({
+  apiKey: "AIzaSyBqYqLew5sf41zrQGr_GLm8d22hanNtWvg",
+  authDomain: "kioscopro.firebaseapp.com",
+  projectId: "kioscopro",
+  storageBucket: "kioscopro.firebasestorage.app",
+  messagingSenderId: "334703637356",
+  appId: "1:334703637356:web:cfd74b2143e56f09903949"
+});
+const db = getFirestore(app);
+const REF = doc(db, 'kioscos', 'peyaConfig');
+const $ = id => document.getElementById(id);
+const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+// PEYA-ID-START (copia exacta de peyaListingId de index.html; la prueba verifica que coincidan)
+function peyaListingId(category, name) {
+  const s = String(category) + '\u241F' + String(name);
+  let h1 = 0x811c9dc5, h2 = 0x01000193;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 16777619) >>> 0;
+    h2 = Math.imul(h2 + c, 2246822519) >>> 0;
+  }
+  return 'L' + h1.toString(36) + h2.toString(36);
+}
+// PEYA-ID-END
+
+let cfg = null;
+let extAlive = 0;          // último mensaje de la extensión
+let lastFetchReq = null;   // último pedido de "Traer productos" atendido
+const simulatedSent = new Set();
+
+// ---------- Firebase ----------
+onSnapshot(REF, snap => {
+  $('st-fb').textContent = 'Firebase conectado';
+  $('st-fb').className = 'pill ok';
+  cfg = snap.exists() ? snap.data() : { listings: {}, settings: { mode: 'simulacion' }, events: [] };
+  render();
+  sendQueue();
+  // Pedido de "Traer productos" hecho desde Kiosco Pro
+  const req = cfg.bridgeRequest;
+  if (req && req.type === 'fetch' && req.at !== lastFetchReq && Date.now() - req.at < 120000) {
+    lastFetchReq = req.at;
+    requestFetch();
+  }
+}, err => {
+  $('st-fb').textContent = 'Firebase: ' + err.code;
+  $('st-fb').className = 'pill bad';
+});
+
+async function update(fields) {
+  const payload = Object.assign({ updatedAt: Date.now() }, fields);
+  try { await updateDoc(REF, payload); }
+  catch (e) {
+    if (e && e.code === 'not-found') {
+      // Primera vez: el documento de PedidosYa todavía no existe. Se crea vacío
+      // (merge: no pisa nada si Kiosco Pro lo crea al mismo tiempo) y se reintenta.
+      try {
+        await setDoc(REF, { updatedAt: Date.now() }, { merge: true });
+        await updateDoc(REF, payload);
+        return;
+      } catch (e2) { e = e2; }
+    }
+    showAlert('No se pudo guardar en Firebase: ' + (e.code || e.message));
+  }
+}
+function addEvent(ev) {
+  ev = Object.assign({ id: 'EV-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6), at: Date.now() }, ev);
+  return update({ events: arrayUnion(ev) });
+}
+
+// Latido: Kiosco Pro muestra "Extensión conectada" si esto se actualizó hace menos de 90 s
+async function heartbeat() {
+  const ext = Date.now() - extAlive < 60000;
+  await update({ bridge: { lastSeen: Date.now(), ext, mode: (cfg && cfg.settings && cfg.settings.mode) || 'simulacion' } });
+}
+setInterval(heartbeat, 30000);
+setTimeout(heartbeat, 3000);
+
+// ---------- Cola ----------
+function queue() {
+  if (!cfg) return [];
+  const rank = l => (l.pending.by === 'manual' ? 0 : 10) + (l.pending.action === 'pause' ? 0 : 1);
+  return Object.values(cfg.listings || {}).filter(l => l.pending && l.linked && !l.missing)
+    .sort((a, b) => rank(a) - rank(b) || a.pending.at - b.pending.at)
+    .map(l => ({ listingId: l.id, category: l.category, name: l.name, action: l.pending.action, by: l.pending.by, pendingAt: l.pending.at,
+      simulated: !!(l.simulated && l.simulated.at === l.pending.at) }));
+}
+function sendQueue() {
+  if (!cfg) return;
+  toExt({ type: 'queue', items: queue(), mode: (cfg.settings && cfg.settings.mode) || 'simulacion' });
+}
+setInterval(sendQueue, 15000);
+
+// ---------- Mensajes con la extensión ----------
+function toExt(msg) { window.postMessage(Object.assign({ src: 'peya-puente' }, msg), window.location.origin); }
+window.addEventListener('message', async ev => {
+  if (ev.source !== window || !ev.data || ev.data.src !== 'peya-ext') return;
+  const m = ev.data;
+  extAlive = Date.now();
+  if (!$('st-ext').classList.contains('ok')) { $('st-ext').textContent = 'Extensión conectada'; $('st-ext').className = 'pill ok'; heartbeat(); }
+  if (m.type === 'hello') { sendQueue(); }
+  else if (m.type === 'result') await onResult(m);
+  else if (m.type === 'catalog') await onCatalog(m.items || [], m.warnings || [], !!m.partial);
+  else if (m.type === 'alert') { showAlert(m.text); addEvent({ type: 'alerta', name: m.name || '', category: m.category || '', by: 'auto', result: 'error', detail: m.text }); }
+  else if (m.type === 'diag') { await copyText(m.text); $('action-msg').textContent = '✔ Diagnóstico copiado (' + m.text.length + ' caracteres). Pegalo en el chat con Claude.'; }
+  else if (m.type === 'status') { $('action-msg').textContent = m.text; if (testing) $('test-msg').textContent = m.text; }
+  else if (m.type === 'testResult') await onTestResult(m);
+});
+setInterval(() => {
+  if (Date.now() - extAlive > 60000) { $('st-ext').textContent = 'Extensión: no detectada'; $('st-ext').className = 'pill bad'; }
+  toExt({ type: 'ping' });
+}, 10000);
+toExt({ type: 'ping' });
+
+// Resultado de una orden (simulada o real)
+async function onResult(r) {
+  const l = cfg && cfg.listings && cfg.listings[r.listingId];
+  if (!l || !l.pending || l.pending.at !== r.pendingAt) return; // ya no es la orden vigente
+  if (r.simulated) {
+    const key = r.listingId + ':' + r.pendingAt;
+    if (simulatedSent.has(key)) return;
+    simulatedSent.add(key);
+    await update({ ['listings.' + l.id + '.simulated']: { at: r.pendingAt, detail: r.detail || '' } });
+    await addEvent({ type: l.pending.action, listingId: l.id, name: l.name, category: l.category, by: l.pending.by, result: 'simulado', detail: r.detail || '' });
+    return;
+  }
+  // Modo real (etapa 4): se confirma solo lo que se leyó en el portal después del cambio
+  const fields = {};
+  if (r.ok) {
+    fields['listings.' + l.id + '.confirmed'] = r.state;
+    fields['listings.' + l.id + '.pausedBy'] = r.state === 'paused' ? l.pending.by : null;
+    fields['listings.' + l.id + '.pausedSince'] = r.state === 'paused' ? Date.now() : null;
+    fields['listings.' + l.id + '.pending'] = null;
+    fields['listings.' + l.id + '.error'] = null;
+  } else {
+    fields['listings.' + l.id + '.error'] = r.detail || 'El portal no confirmó el cambio';
+  }
+  await update(fields);
+  await addEvent({ type: l.pending.action, listingId: l.id, name: l.name, category: l.category, by: l.pending.by, result: r.ok ? 'ok' : 'error', detail: r.detail || '' });
+  if (!r.ok) showAlert('No se pudo ' + (l.pending.action === 'pause' ? 'pausar' : 'activar') + ' "' + l.name + '": ' + (r.detail || ''));
+}
+
+// Lista leída del portal: nuevas o renombradas quedan "sin enlazar"; las que no
+// aparecen se marcan "no está en el portal" y no se tocan.
+async function onCatalog(items, warnings, partial) {
+  if (!cfg) return;
+  const fields = {};
+  const seen = new Set();
+  let added = 0;
+  for (const it of items) {
+    const id = peyaListingId(it.category, it.name);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const l = (cfg.listings || {})[id];
+    const state = it.active === true ? 'active' : it.active === false ? 'paused' : null;
+    if (!l) {
+      added++;
+      fields['listings.' + id] = { id, category: it.category, name: it.name, price: parseFloat(it.price) || 0, linked: false, recipe: [], auto: true,
+        confirmed: state, pausedBy: null, pending: null, error: null, missing: false, createdAt: Date.now() };
+    } else {
+      fields['listings.' + id + '.price'] = parseFloat(it.price) || l.price || 0;
+      fields['listings.' + id + '.missing'] = false;
+      if (!l.pending && state) {
+        fields['listings.' + id + '.confirmed'] = state;
+        if (state === 'active') fields['listings.' + id + '.pausedBy'] = null;
+      }
+    }
+  }
+  let missing = 0;
+  // Si la lectura quedó incompleta no se marca nada como "ya no está"
+  if (items.length && !partial) {
+    for (const l of Object.values(cfg.listings || {})) {
+      if (!seen.has(l.id) && !l.missing) { fields['listings.' + l.id + '.missing'] = true; missing++; }
+    }
+  }
+  await update(fields);
+  await addEvent({ type: 'traer', name: '', category: '', by: 'manual', result: 'ok',
+    detail: items.length + ' publicaciones leídas, ' + added + ' nuevas, ' + missing + ' ya no están' + (warnings.length ? ' · ' + warnings.join(' · ') : '') });
+  $('action-msg').textContent = '✔ ' + items.length + ' publicaciones leídas (' + added + ' nuevas, ' + missing + ' que ya no están).' + (warnings.length ? ' Avisos: ' + warnings.join(' · ') : '');
+}
+
+// ---------- Prueba real con un producto ----------
+let testing = false;
+window.testApply = action => {
+  if (testing) return;
+  if (Date.now() - extAlive > 60000) { $('test-msg').textContent = '✖ La extensión no está conectada.'; return; }
+  const l = cfg && cfg.listings && cfg.listings[$('test-listing').value];
+  if (!l) { $('test-msg').textContent = 'Elegí una publicación.'; return; }
+  const verbo = action === 'pause' ? 'PAUSAR' : 'ACTIVAR';
+  if (!confirm('¿' + verbo + ' de verdad "' + l.name + '" (' + l.category + ') en el portal de PedidosYa?')) return;
+  testing = true;
+  $('test-msg').textContent = 'Enviando a la extensión… (mirá la pestaña del portal)';
+  toExt({ type: 'testApply', listingId: l.id, category: l.category, name: l.name, action });
+};
+async function onTestResult(r) {
+  testing = false;
+  $('test-msg').textContent = (r.ok ? '✔ ' : '✖ ') + r.detail;
+  const l = cfg && cfg.listings && cfg.listings[r.listingId];
+  if (!l) return;
+  const f = {};
+  if (r.state) {
+    f['listings.' + l.id + '.confirmed'] = r.state;
+    // Lo pausado a mano queda pausado: Kiosco Pro no lo reactiva solo
+    f['listings.' + l.id + '.pausedBy'] = r.state === 'paused' ? 'manual' : null;
+    f['listings.' + l.id + '.pausedSince'] = r.state === 'paused' ? Date.now() : null;
+    f['listings.' + l.id + '.pending'] = null;
+  }
+  f['listings.' + l.id + '.error'] = r.ok ? null : r.detail;
+  await update(f);
+  await addEvent({ type: r.action, listingId: l.id, name: l.name, category: l.category, by: 'manual', result: r.ok ? 'ok' : 'error', detail: 'Prueba real: ' + r.detail });
+}
+
+window.requestFetch = () => {
+  if (Date.now() - extAlive > 60000) { $('action-msg').textContent = '✖ La extensión no está conectada.'; return; }
+  $('action-msg').textContent = 'Leyendo el portal… (no cambies de pestaña en el portal mientras tanto)';
+  toExt({ type: 'fetch' });
+};
+window.requestDiag = () => {
+  if (Date.now() - extAlive > 60000) { $('action-msg').textContent = '✖ La extensión no está conectada.'; return; }
+  $('action-msg').textContent = 'Armando diagnóstico…';
+  toExt({ type: 'diag' });
+};
+async function copyText(t) {
+  try { await navigator.clipboard.writeText(t); }
+  catch (_) { const ta = document.createElement('textarea'); ta.value = t; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); }
+}
+
+// ---------- Alertas ----------
+function showAlert(text) {
+  $('alert-text').textContent = '🚨 ' + text;
+  $('alert').style.display = 'block';
+  try {
+    const ctx = new AudioContext();
+    [0, .3, .6, .9].forEach(t => { const o = ctx.createOscillator(), g = ctx.createGain(); o.type = 'square'; o.frequency.value = 880;
+      g.gain.setValueAtTime(.2, ctx.currentTime + t); g.gain.exponentialRampToValueAtTime(.001, ctx.currentTime + t + .25);
+      o.connect(g); g.connect(ctx.destination); o.start(ctx.currentTime + t); o.stop(ctx.currentTime + t + .25); });
+  } catch (_) {}
+}
+window.clearAlert = () => { $('alert').style.display = 'none'; };
+
+// ---------- Pantalla ----------
+function renderTestSelect() {
+  const sel = $('test-listing'); const cur = sel.value;
+  const L = Object.values(cfg.listings || {}).filter(l => !l.missing).sort((a, b) => a.category.localeCompare(b.category) || a.name.localeCompare(b.name));
+  sel.innerHTML = '<option value="">— Elegí una publicación —</option>' + L.map(l => '<option value="' + esc(l.id) + '">' + esc(l.category) + ' › ' + esc(l.name) +
+    ' (' + (l.confirmed === 'active' ? 'activa' : l.confirmed === 'paused' ? 'pausada' : '?') + ')</option>').join('');
+  sel.value = cur;
+}
+function render() {
+  renderTestSelect();
+  const mode = (cfg.settings && cfg.settings.mode) || 'simulacion';
+  $('st-mode').textContent = mode === 'real' ? 'MODO REAL' : 'Modo simulación';
+  $('st-mode').className = 'pill ' + (mode === 'real' ? 'bad' : 'warn');
+  const q = queue();
+  $('q-count').textContent = q.length ? '(' + q.length + ')' : '';
+  $('queue').innerHTML = q.length ? q.map(x => `<div class="row"><b>${x.action === 'pause' ? 'Pausar' : 'Activar'}</b>
+      <span>${esc(x.category)} › ${esc(x.name)}</span><span class="muted">${x.by === 'manual' ? 'a mano' : 'automático'}${x.simulated ? ' · simulado' : ''}</span></div>`).join('')
+    : '<p class="muted">No hay cambios pendientes.</p>';
+  const evs = (cfg.events || []).slice(-40).reverse();
+  $('events').innerHTML = evs.length ? evs.map(e => `<div class="row"><span class="muted" style="width:140px">${new Date(e.at).toLocaleString('es-AR')}</span>
+      <b>${esc(e.type)}</b><span>${esc(e.category)}${e.category ? ' › ' : ''}${esc(e.name)}</span><span class="muted">${esc(e.result)}</span>
+      ${e.detail ? `<span class="muted" style="width:100%">${esc(e.detail)}</span>` : ''}</div>`).join('') : '<p class="muted">Sin movimientos.</p>';
+}
+</script>
+</body>
+</html>

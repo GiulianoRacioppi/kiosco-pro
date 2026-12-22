@@ -1,0 +1,42 @@
+{
+  "manifest_version": 3,
+  "name": "Kiosco Pro – PedidosYa",
+  "version": "0.5.0",
+  "description": "Pausa y activa publicaciones del portal de PedidosYa según el stock de Kiosco Pro (simulación o real).",
+  "permissions": [
+    "storage",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://giulianoracioppi.github.io/kiosco-pro/*",
+    "https://portal-app.pedidosya.com/*",
+    "http://localhost:8765/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://giulianoracioppi.github.io/kiosco-pro/peya-puente.html*",
+        "http://localhost:8765/peya-puente.html*"
+      ],
+      "js": [
+        "puente.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://portal-app.pedidosya.com/*"
+      ],
+      "js": [
+        "portal.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "Kiosco Pro – PedidosYa"
+  }
+}

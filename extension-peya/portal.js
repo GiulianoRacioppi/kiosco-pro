@@ -1,0 +1,401 @@
+// Corre dentro del portal de PedidosYa (portal-app.pedidosya.com).
+// ETAPA 3: SOLO LECTURA. Abre categorías para poder ver sus productos (el
+// portal solo carga la categoría abierta) y lee nombre, precio y si el
+// interruptor está prendido. NUNCA hace clic en un interruptor, precio,
+// promoción, pedido, estado del local ni ningún otro botón.
+// No llama a servidores ni lee cookies o tokens: solo mira la página.
+(function () {
+  if (window.__peyaPortalLoaded) return;
+  window.__peyaPortalLoaded = true;
+
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  // Comparación exacta: respeta acentos ("Panaderia" ≠ "Panadería"); solo unifica espacios.
+  const clean = s => String(s == null ? '' : s).normalize('NFC').replace(/\s+/g, ' ').trim();
+  // Saca contadores tipo "Bebidas (12)" o "Bebidas 12 productos"
+  const catLabel = s => clean(s).replace(/\s*\(\d+\)\s*$/, '').replace(/\s+\d+\s+productos?$/i, '').trim();
+
+  // Palabras de botones que nunca se tocan, aunque parezcan una categoría
+  const FORBIDDEN = /eliminar|borrar|editar|precio|crear promo|nueva promo|descuento|cerrar|abrir local|pausar local|pedido|guardar|confirmar|cancelar|agregar|crear|nuevo|nueva|duplicar|importar|exportar|salir|cerrar sesi/i;
+  // '$ 1.500' o '1500,00 ARS' (así lo muestra el portal)
+  const PRICE = /\$\s?\d[\d.]*(,\d+)?|\d[\d.]*(,\d+)?\s*ARS\b/i;
+  const STATE_WORDS = /^(disponible|no disponible|agotado|sin stock|activo|inactivo|pausado|visible|oculto)$/i;
+
+  // Un link que lleva a otra página del portal (Promociones, Pedidos, etc.) nunca es una categoría
+  function leavesPage(el) {
+    const a = el.matches('a[href]') ? el : el.querySelector('a[href]');
+    if (!a) return false;
+    const href = a.getAttribute('href') || '';
+    if (!href || href.startsWith('#') || /^javascript:/i.test(href)) return false;
+    try { return new URL(href, location.href).pathname !== location.pathname; } catch (_) { return true; }
+  }
+
+  function visible(el) {
+    if (!el || !el.isConnected) return false;
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+    if (cs.display === 'contents') return true;
+    const r = el.getBoundingClientRect();
+    return !(r.width === 0 && r.height === 0);
+  }
+
+  // querySelectorAll que también entra en los componentes encapsulados (shadow DOM)
+  function deepAll(sel, root) {
+    root = root || document;
+    const out = Array.from(root.querySelectorAll(sel));
+    const hosts = Array.from(root.querySelectorAll('*')).filter(e => e.shadowRoot);
+    if (root.shadowRoot) hosts.unshift(root);
+    for (const h of hosts) out.push(...deepAll(sel, h.shadowRoot));
+    return out;
+  }
+  function deepOne(sel, root) { return deepAll(sel, root)[0] || null; }
+
+  // Textos visibles de un elemento, uno por renglón (sin botones ni íconos)
+  // conButtons: para nombres de categoría (en algunos diseños el nombre está dentro de un botón)
+  function textLines(el, conButtons) {
+    const lines = [];
+    const walk = n => {
+      if (n.nodeType === 3) { const t = clean(n.textContent); if (t) lines.push(t); return; }
+      if (n.nodeType !== 1 && n.nodeType !== 11) return;
+      if (n.nodeType === 1 && n.matches(conButtons ? 'input, svg, img, [role=switch], [aria-hidden=true], style, script' : 'input, button, svg, img, [role=switch], [aria-hidden=true], style, script')) return;
+      (n.shadowRoot ? [n.shadowRoot] : []).concat(Array.from(n.childNodes)).forEach(walk);
+    };
+    walk(el);
+    return lines;
+  }
+
+  // ---------- Productos ----------
+  function productItems(root) {
+    return deepAll('li', root).filter(li => {
+      const boxes = deepAll('input[type=checkbox]', li);
+      if (boxes.length !== 1) return false;
+      // li "hoja": que no contenga otros li con interruptor (evita listas anidadas)
+      return !deepAll('li', li).some(x => deepOne('input[type=checkbox]', x));
+    });
+  }
+
+  function productInfo(li) {
+    const box = deepOne('input[type=checkbox]', li);
+    const lines = textLines(li);
+    let price = null;
+    const priceLine = lines.find(l => PRICE.test(l));
+    if (priceLine) {
+      const m = priceLine.match(PRICE)[0].replace(/ARS|\$|\s/gi, '').replace(/\./g, '').replace(',', '.');
+      price = parseFloat(m) || null;
+    }
+    // Nombre: el elemento con clase "name"/"title" si existe; si no, la primera línea que no es precio ni estado
+    let name = '';
+    const named = li.querySelector('[class*="name" i], [class*="title" i], [data-testid*="name" i]');
+    if (named && !named.querySelector('input')) name = clean(named.innerText || named.textContent);
+    if (!name || PRICE.test(name)) name = lines.find(l => !PRICE.test(l) && !STATE_WORDS.test(l)) || '';
+    return { li, box, name, price, active: !!box.checked };
+  }
+
+  // ---------- Categorías (dos diseños) ----------
+  // Ancha: lista lateral de categorías; angosta: acordeón con encabezados desplegables.
+  // Tarjeta de categoría del portal: dos renglones, "Panaderia" y "12 Productos"
+  const COUNT = /^(\d+)\s+productos?$/i;
+  function catName(el) { return catLabel(textLines(el, true).join(' ')); }
+  function catCount(el) { const L = textLines(el, true); const m = L.length && L[L.length - 1].match(COUNT); return m ? parseInt(m[1]) : null; }
+  function cardCategories() {
+    const cards = deepAll('button, a, [role=button], [role=tab], li, div').filter(el => {
+      if (!visible(el)) return false;
+      const L = textLines(el, true);
+      return L.length === 2 && COUNT.test(L[1]) && L[0].length < 60 && !FORBIDDEN.test(L[0]) && !leavesPage(el);
+    });
+    return cards.filter(el => !cards.some(o => o !== el && o.contains(el)));
+  }
+
+  function categoryCandidates() {
+    const cards = cardCategories();
+    if (cards.length) {
+      const seen = new Set();
+      return { layout: 'tarjetas', list: cards.filter(el => { const k = catName(el); if (seen.has(k)) return false; seen.add(k); return true; }) };
+    }
+    const prodLis = new Set(productItems());
+    const insideProduct = el => Array.from(prodLis).some(li => li.contains(el));
+    const ok = el => visible(el) && !insideProduct(el) && !el.querySelector('input') && !leavesPage(el) && !el.closest('header, nav') &&
+      clean(el.innerText).length > 0 && clean(el.innerText).length < 60 && !FORBIDDEN.test(clean(el.innerText));
+
+    // Acordeón: encabezados con aria-expanded
+    const acc = Array.from(document.querySelectorAll('[aria-expanded]')).filter(el =>
+      ok(el) && !el.closest('nav[aria-label], header') && !/menu|men[uú] principal|usuario|perfil|notific/i.test(el.getAttribute('aria-label') || ''));
+    // Lateral: pestañas o ítems de una lista de categorías
+    const side = Array.from(document.querySelectorAll('[role=tab], aside li, aside button, aside a, [class*="categor" i] li, [class*="categor" i] button, [class*="sidebar" i] li'))
+      .filter(ok);
+
+    const layout = side.length >= 2 && (!acc.length || window.innerWidth >= 900) ? 'lateral' : acc.length ? 'acordeon' : 'ninguno';
+    let list = layout === 'lateral' ? side : layout === 'acordeon' ? acc : [];
+    // Quedarse con el elemento más externo de cada nombre y sin repetidos
+    const seen = new Set();
+    list = list.filter(el => !list.some(o => o !== el && o.contains(el)))
+      .filter(el => { const k = catName(el); if (seen.has(k)) return false; seen.add(k); return true; });
+    return { layout, list };
+  }
+
+  function productsSignature() {
+    return productItems().filter(visible).map(li => productInfo(li).name).join('|');
+  }
+
+  async function waitChange(before, ms = 8000) {
+    const t0 = Date.now();
+    while (Date.now() - t0 < ms) {
+      await sleep(300);
+      const now = productsSignature();
+      if (now && now !== before) { await sleep(500); return true; }
+    }
+    return false;
+  }
+
+  // El elemento a cliquear: si el renglón tiene un botón o link adentro, ese (el clic no baja a los hijos)
+  function clickTarget(el) {
+    const inner = el.matches('button, a, [role=tab], [role=button]') ? null : el.querySelector('button, a, [role=tab], [role=button]');
+    return inner && !FORBIDDEN.test(clean(inner.innerText)) ? inner : el;
+  }
+
+  function isSelected(el) {
+    const t = clickTarget(el);
+    if (t !== el && isSelectedOne(t)) return true;
+    return isSelectedOne(el);
+  }
+  function isSelectedOne(el) {
+    return el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-expanded') === 'true' ||
+      el.getAttribute('aria-current') === 'true' || /\b(active|selected|is-active|current)\b/i.test(el.className || '');
+  }
+
+  // Abre una categoría (clic en su nombre: no es un interruptor). Devuelve los productos visibles que le pertenecen.
+  // Título de la categoría abierta en el portal (data-testid=item-list-header)
+  function openHeader() { return deepOne('[data-testid=item-list-header] h1, [data-testid=item-list-header] h2, [data-testid=item-list-header] h3, [data-testid=item-list-header] h4, [data-testid=item-list-header] h5, [data-testid=item-list-header] h6'); }
+
+  async function openCategory(cat, layout) {
+    const before = productsSignature();
+    const hdr0 = openHeader();
+    const alreadyOpen = hdr0 ? clean(hdr0.textContent) === cat.name : isSelected(cat.el);
+    if (!alreadyOpen) {
+      const target = clickTarget(cat.el);
+      target.scrollIntoView({ block: 'center' });
+      target.click();
+      await waitChange(before);
+    }
+    await sleep(400);
+    // Si el portal muestra el título de la categoría abierta, tiene que ser EXACTAMENTE esta
+    if (openHeader()) {
+      const t0 = Date.now();
+      while (clean(openHeader() && openHeader().textContent) !== cat.name && Date.now() - t0 < 8000) await sleep(300);
+      if (clean(openHeader() && openHeader().textContent) !== cat.name) return null;
+      await sleep(600);
+    }
+    const area = deepOne('[data-testid=product-page-content]');
+    let items = productItems(area || undefined).filter(visible);
+    if (layout === 'acordeon') {
+      // En el acordeón, solo los productos debajo de este encabezado
+      const region = regionOf(cat.el);
+      if (region) items = items.filter(li => region.contains(li));
+    }
+    return items.map(productInfo);
+  }
+
+  function regionOf(header) {
+    const id = header.getAttribute('aria-controls');
+    if (id && document.getElementById(id)) return document.getElementById(id);
+    let n = header;
+    for (let i = 0; i < 4 && n; i++) {
+      if (n.nextElementSibling && productItems(n.nextElementSibling).length) return n.nextElementSibling;
+      n = n.parentElement;
+    }
+    return null;
+  }
+
+  function sessionProblem() {
+    if (/login|signin|auth/i.test(location.pathname + location.hash) || document.querySelector('input[type=password]')) return 'La sesión del portal está cerrada: iniciá sesión de nuevo.';
+    if (!/menu-management/.test(location.href)) return 'El portal no está en la página de Menú (menu-management-v2).';
+    const dlg = Array.from(document.querySelectorAll('[role=dialog], [role=alertdialog], dialog[open]')).find(visible);
+    if (dlg) return 'Hay una ventana abierta en el portal ("' + clean(dlg.innerText).slice(0, 60) + '"): cerrala a mano.';
+    return null;
+  }
+
+  // ---------- Lectura completa ----------
+  async function readAll() {
+    const prob = sessionProblem();
+    if (prob) return { ok: false, error: prob };
+    const { layout, list } = categoryCandidates();
+    if (!list.length) return { ok: false, error: 'No encontré la lista de categorías. Usá "Diagnóstico" y mandáselo a Claude.' };
+    const cats = list.map(el => ({ el, name: catName(el), count: catCount(el) })).filter(c => c.name);
+    const items = [];
+    const warnings = [];
+    let partial = false;
+    progress('Encontré ' + cats.length + ' categorías (diseño ' + layout + '): ' + cats.map(c => c.name).join(', '));
+    let n = 0;
+    for (const cat of cats) {
+      progress('Leyendo "' + cat.name + '" (' + (++n) + ' de ' + cats.length + ')…');
+      const p2 = sessionProblem();
+      if (p2) return { ok: false, error: p2 };
+      if (cat.count === 0) continue; // el portal dice "0 Productos": no hay nada que leer
+      const prods = await openCategory(cat, layout);
+      if (!prods) { warnings.push('"' + cat.name + '" no se abrió'); partial = true; continue; }
+      if (!prods.length) { warnings.push('"' + cat.name + '" sin productos o no se abrió'); partial = true; continue; }
+      const names = new Set();
+      for (const p of prods) {
+        if (!p.name) { warnings.push('Un producto sin nombre en "' + cat.name + '"'); partial = true; continue; }
+        if (names.has(p.name)) { warnings.push('"' + p.name + '" aparece dos veces en "' + cat.name + '"'); continue; }
+        names.add(p.name);
+        items.push({ category: cat.name, name: p.name, price: p.price, active: p.active });
+      }
+      if (cat.count != null && names.size !== cat.count) warnings.push('"' + cat.name + '": el portal dice ' + cat.count + ' productos y leí ' + names.size);
+    }
+    return { ok: true, items, warnings, partial, layout };
+  }
+
+  // ---------- Buscar un producto exacto (para simular o, en la etapa 4, cambiar) ----------
+  async function locate(category, name) {
+    const prob = sessionProblem();
+    if (prob) return { ok: false, error: prob };
+    const { layout, list } = categoryCandidates();
+    const matches = list.filter(el => catName(el) === clean(category));
+    if (!matches.length) return { ok: false, error: 'No encontré la categoría exacta "' + category + '" en el portal' };
+    if (matches.length > 1) return { ok: false, error: 'Hay más de una categoría "' + category + '"' };
+    const prods = await openCategory({ el: matches[0], name: clean(category) }, layout);
+    if (!prods) return { ok: false, error: 'No se abrió la categoría "' + category + '" en el portal' };
+    const found = prods.filter(p => p.name === clean(name));
+    if (!found.length) return { ok: false, error: 'No encontré "' + name + '" dentro de "' + category + '"' };
+    if (found.length > 1) return { ok: false, error: '"' + name + '" aparece más de una vez en "' + category + '"' };
+    return { ok: true, active: found[0].active, layout, _item: found[0] };
+  }
+
+  // ---------- ETAPA 4: cambiar UN producto (solo el interruptor y su ventana) ----------
+  // Ventanas y paneles laterales abiertos (en el portal, "Establecer como no disponible" es un panel que entra por la derecha)
+  function dialogs() {
+    const found = deepAll('[role=dialog], [role=alertdialog], dialog[open], .MuiDrawer-root, .MuiModal-root, [class*="drawer" i], [class*="sheet" i], [class*="modal" i]')
+      .filter(el => visible(el) && textLines(el, true).length > 0);
+    const panel = unavailablePanel();
+    if (panel && !found.some(d => d.contains(panel) || panel.contains(d))) found.unshift(panel);
+    return found.filter(el => !found.some(o => o !== el && o.contains(el)));
+  }
+  // El panel "Establecer como no disponible": el contenedor más chico que tiene ese título y el botón Confirmar
+  function unavailablePanel() {
+    const titles = deepAll('h1, h2, h3, h4, h5, h6, p, span, div').filter(el => visible(el) && clean(el.textContent) === 'Establecer como no disponible');
+    for (const t of titles) {
+      let n = t.parentElement;
+      while (n && n !== document.body) {
+        if (exactIn(n, 'Confirmar', 'button, [role=button]').length && exactIn(n, 'Cancelar', 'button, [role=button]').length) return n;
+        n = n.parentElement || (n.getRootNode && n.getRootNode().host) || null;
+      }
+    }
+    return null;
+  }
+  // El radio que corresponde a una opción: el del contenedor más cercano que tenga uno solo
+  function radioOf(el, stop) {
+    let n = el;
+    while (n && n !== stop) {
+      const rs = deepAll('input[type=radio], [role=radio]', n);
+      if (rs.length === 1) return rs[0];
+      if (rs.length > 1) return null;
+      n = n.parentElement;
+    }
+    return null;
+  }
+  function exactIn(root, text, sel) {
+    return deepAll(sel || 'label, button, [role=radio], [role=option], [role=menuitem], li, p, span, div', root)
+      .filter(el => visible(el) && clean(textLines(el, true).join(' ')) === text);
+  }
+  function innermost(list) { return list.filter(el => !list.some(o => o !== el && el.contains(o))); }
+  async function waitFor(fn, ms) { const t0 = Date.now(); while (Date.now() - t0 < ms) { const v = fn(); if (v) return v; await sleep(250); } return fn(); }
+  async function cancelDialog(dlg) {
+    const b = innermost(exactIn(dlg, 'Cancelar', 'button, [role=button]'))[0] || deepOne('button[aria-label*="errar" i], button[aria-label*="lose" i]', dlg);
+    if (b) { b.click(); await sleep(800); }
+  }
+
+  async function apply(category, name, action) {
+    if (dialogs().length) return { ok: false, error: 'Hay una ventana abierta en el portal: cerrala a mano antes.' };
+    const r = await locate(category, name);
+    if (!r.ok) return r;
+    const it = r._item;
+    const want = action === 'pause' ? false : true;
+    if (it.active === want) return { ok: true, already: true, active: it.active };
+    // Revisar otra vez justo antes del clic: mismo producto, mismo nombre, un solo interruptor
+    if (!it.li.isConnected || productInfo(it.li).name !== clean(name)) return { ok: false, error: 'El producto cambió en pantalla antes del clic; no toqué nada' };
+    it.box.scrollIntoView({ block: 'center' });
+    await sleep(300);
+    it.box.click();                       // ÚNICO clic sobre el producto: su interruptor
+    if (action === 'activate') {
+      await sleep(1500);
+      const d = dialogs();
+      if (d.length) return { ok: false, error: 'Apareció una ventana inesperada al activar: "' + clean(textLines(d[0], true).join(' ')).slice(0, 120) + '". No toqué nada más.' };
+      return { ok: true, clicked: true };
+    }
+    // Pausar: ventana "Establecer como no disponible"
+    const dlg = await waitFor(() => unavailablePanel() || deepAll('[role=dialog], [role=alertdialog], dialog[open]').filter(visible)[0], 8000);
+    if (!dlg) return { ok: false, error: 'No apareció la ventana "Establecer como no disponible" (revisá el portal: el interruptor pudo haber cambiado)' };
+    const txt = clean(textLines(dlg, true).join(' '));
+    if (!/no disponible/i.test(txt) || !txt.includes(clean(name))) {
+      await cancelDialog(dlg);
+      return { ok: false, error: 'La ventana no muestra "' + name + '" (dice: "' + txt.slice(0, 160) + '"). Toqué Cancelar.' };
+    }
+    const opt = innermost(exactIn(dlg, 'Hasta que lo vuelva a activar'))[0];
+    if (!opt) { await cancelDialog(dlg); return { ok: false, error: 'No encontré la opción "Hasta que lo vuelva a activar" (la ventana dice: "' + txt.slice(0, 200) + '"). Toqué Cancelar.' }; }
+    const radio = radioOf(opt, dlg);
+    const optClick = opt.closest('label, [role=radio], button, li') || (radio && (radio.closest('label') || radio)) || opt;
+    optClick.click();
+    await sleep(700);
+    if (radio && !(radio.checked || radio.getAttribute('aria-checked') === 'true')) { radio.click(); await sleep(500); }
+    if (radio && !(radio.checked || radio.getAttribute('aria-checked') === 'true')) {
+      await cancelDialog(dlg);
+      return { ok: false, error: 'No quedó elegida la opción "Hasta que lo vuelva a activar". Toqué Cancelar.' };
+    }
+    const conf = innermost(exactIn(dlg, 'Confirmar', 'button, [role=button]'))[0];
+    if (!conf || conf.disabled || conf.getAttribute('aria-disabled') === 'true') { await cancelDialog(dlg); return { ok: false, error: 'El botón Confirmar no está disponible. Toqué Cancelar.' }; }
+    conf.click();
+    const closed = await waitFor(() => !dlg.isConnected || !visible(dlg), 8000);
+    if (!closed) return { ok: false, error: 'La ventana no se cerró después de Confirmar: revisá el portal' };
+    return { ok: true, clicked: true };
+  }
+
+  // ---------- Diagnóstico: estructura de la página, sin datos de clientes ----------
+  function diag() {
+    const out = [];
+    out.push('URL: ' + location.origin + location.pathname);
+    out.push('Ventana: ' + window.innerWidth + 'x' + window.innerHeight);
+    const { layout, list } = categoryCandidates();
+    out.push('Diseño detectado: ' + layout + ' · categorías: ' + list.map(el => catName(el)).join(' | '));
+    const prods = productItems();
+    out.push('Productos con interruptor visibles: ' + prods.filter(visible).length + ' (total ' + prods.length + ')');
+    prods.slice(0, 8).forEach(li => { const p = productInfo(li); out.push('  · ' + JSON.stringify({ name: p.name, price: p.price, active: p.active })); });
+    out.push('Marco: ' + (window.top === window ? 'principal' : 'incrustado') + ' · elementos: ' + document.querySelectorAll('*').length +
+      ' · iframes: ' + document.querySelectorAll('iframe').length + ' · componentes encapsulados: ' + deepAll('*').filter(e => e.shadowRoot).length);
+    out.push('--- Estructura (resumida) ---');
+    let count = 0;
+    (function walk(el, depth) {
+      if (count > 1500 || depth > 40) return;
+      if (!(el instanceof Element) || /^(SCRIPT|STYLE|SVG|PATH|NOSCRIPT|META|LINK)$/i.test(el.tagName)) return;
+      if (!visible(el) && el !== document.body) return;
+      count++;
+      const attrs = [];
+      if (el.id) attrs.push('#' + el.id.slice(0, 30));
+      if (typeof el.className === 'string' && el.className) attrs.push('.' + el.className.trim().split(/\s+/).slice(0, 3).join('.').slice(0, 60));
+      ['role', 'aria-expanded', 'aria-selected', 'aria-controls', 'data-testid', 'type'].forEach(a => { if (el.hasAttribute(a)) attrs.push(a + '=' + String(el.getAttribute(a)).slice(0, 30)); });
+      if (el.matches('input[type=checkbox]')) attrs.push(el.checked ? 'CHECKED' : 'unchecked');
+      const own = Array.from(el.childNodes).filter(n => n.nodeType === 3).map(n => clean(n.textContent)).join(' ').slice(0, 40);
+      out.push('  '.repeat(Math.min(depth, 12)) + el.tagName.toLowerCase() + (attrs.length ? ' ' + attrs.join(' ') : '') + (own ? ' "' + own + '"' : ''));
+      if (el.tagName === 'IFRAME') out.push('  '.repeat(Math.min(depth + 1, 12)) + '[iframe ' + (function () { try { const u = new URL(el.src, location.href); return u.origin + u.pathname; } catch (_) { return el.src; } })() + ']');
+      if (el.shadowRoot) { out.push('  '.repeat(Math.min(depth + 1, 12)) + '#shadow'); Array.from(el.shadowRoot.children).forEach(c => walk(c, depth + 2)); }
+      Array.from(el.children).forEach(c => walk(c, depth + 1));
+    })(document.body, 0);
+    // Por las dudas: sacar teléfonos y mails si apareciera alguno
+    return out.join('\n').replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, '[mail]').replace(/\+?\d[\d\s-]{8,}\d/g, '[número]');
+  }
+
+  // Avisa el progreso: además evita que Chrome duerma la extensión en lecturas largas
+  function progress(text) { try { chrome.runtime.sendMessage({ type: 'progress', text }); } catch (_) {} }
+
+  let busy = false;
+  chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
+    if (msg.type === 'diag') { reply({ text: diag() }); return; }
+    if (busy) { reply({ ok: false, error: 'El portal está ocupado con otra tarea' }); return; }
+    busy = true;
+    const job = msg.type === 'readAll' ? readAll() : msg.type === 'locate' ? locate(msg.category, msg.name).then(x => { delete x._item; return x; }) : msg.type === 'apply' ? apply(msg.category, msg.name, msg.action) : Promise.resolve({ ok: false, error: 'orden desconocida' });
+    job.then(r => reply(r), e => reply({ ok: false, error: 'Error leyendo el portal: ' + (e && e.message) })).finally(() => { busy = false; });
+    return true; // respuesta asíncrona
+  });
+
+  // Para pruebas locales
+  window.__peyaPortal = { readAll, locate, diag, categoryCandidates, apply };
+})();

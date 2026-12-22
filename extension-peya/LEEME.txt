@@ -1,0 +1,46 @@
+EXTENSIÓN "Kiosco Pro – PedidosYa"  (versión 0.5 – simulación o real)
+=====================================================================================
+
+Qué hace
+--------
+- Kiosco Pro (la app de escritorio) decide qué publicaciones pausar o activar.
+- La "página puente" (peya-puente.html, abierta en Chrome) lee esas órdenes
+  de Firebase y se las pasa a esta extensión.
+- La extensión mira el portal de PedidosYa (otra pestaña del mismo Chrome).
+  En simulación no hace clic: muestra qué haría. En modo REAL (lo prendés vos en Kiosco Pro)
+  toca solo el interruptor y su panel, de a un producto, y verifica recargando.
+
+Instalar (una sola vez)
+-----------------------
+1. Copiá la carpeta "extension-peya" a la compu donde vas a tener el portal abierto
+   (por ejemplo a C:\KioscoPro\extension-peya). No la borres después: Chrome la usa desde ahí.
+2. En Chrome abrí:  chrome://extensions
+3. Arriba a la derecha prendé "Modo de desarrollador".
+4. Tocá "Cargar descomprimida" y elegí la carpeta "extension-peya".
+5. Tiene que aparecer "Kiosco Pro – PedidosYa 0.3.0".
+
+Usar
+----
+1. En Chrome, pestaña 1: https://giulianoracioppi.github.io/kiosco-pro/peya-puente.html
+   Arriba tiene que decir "Firebase conectado" y "Extensión conectada".
+2. Pestaña 2: el portal de PedidosYa, en Menú (portal-app.pedidosya.com/menu-management-v2),
+   con la sesión iniciada.
+3. En Kiosco Pro → PedidosYa, arriba tiene que decir "● Extensión conectada" (puede tardar 30 s).
+4. "Traer productos de PedidosYa" (en Kiosco Pro o en la página puente): la extensión
+   recorre las categorías del portal, solo leyendo, y carga la lista en Kiosco Pro.
+   Mientras lee, no toques la pestaña del portal.
+5. Enlazá las publicaciones (recetas) en Kiosco Pro y prendé "Automático".
+   Las órdenes aparecen como "Simulado: pausaría…" con el detalle de qué haría.
+
+Si algo no anda
+---------------
+- En la página puente tocá "Diagnóstico (copiar)" y pegáselo a Claude en el chat.
+  Copia la estructura de la página del portal (sin datos de clientes) para ajustar la extensión.
+- Si el portal pide iniciar sesión o tiene una ventana abierta, la extensión frena y avisa con sonido.
+
+Seguridad
+---------
+- Permisos: solo la página puente de Kiosco Pro y portal-app.pedidosya.com.
+- No llama a los servidores de PedidosYa ni lee cookies o contraseñas.
+- No toca precios, promociones, pedidos, el estado del local ni ningún botón.
+- Límites: un producto por vez, 10 s entre cambios, máximo 20 por hora. Si algo no coincide, no reintenta: avisa.

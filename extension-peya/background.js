@@ -12,7 +12,6 @@ let mode = 'simulacion';
 let busy = false;
 let lastAction = 0;
 const done = new Set();        // órdenes ya resueltas en esta sesión (listingId:pendingAt)
-let realWarned = false;
 
 // Progreso que manda el portal mientras lee
 chrome.runtime.onMessage.addListener((m, sender) => {
@@ -98,9 +97,13 @@ async function process() {
       const item = queue.find(x => !done.has(x.listingId + ':' + x.pendingAt) && (mode === 'real' || !x.simulated));
       if (!item) break;
       if (mode === 'real') {
-        // Etapa 4: todavía no se hace clic de verdad
-        if (!realWarned) { realWarned = true; alertPuente('Modo REAL todavía no está habilitado en esta versión de la extensión (llega en la etapa 4). No se hizo ningún cambio.'); }
-        break;
+        // Modo real: mismo mecanismo que la prueba a mano (un producto, 10 s entre cambios, 20 por hora, verificación)
+        const r = await applyOne(item);
+        if (r.retryLater) { status(r.detail + ' · queda pendiente'); break; }
+        done.add(item.listingId + ':' + item.pendingAt); // no se reintenta: si falló, queda en Error
+        send({ type: 'result', listingId: item.listingId, pendingAt: item.pendingAt, simulated: false, ok: r.ok, state: r.state || null, detail: r.detail });
+        if (!r.ok) alertPuente('"' + item.category + ' › ' + item.name + '": ' + r.detail, { name: item.name, category: item.category });
+        continue;
       }
       const wait = lastAction + GAP_MS - Date.now();
       if (wait > 0) await new Promise(r => setTimeout(r, wait));
@@ -146,20 +149,25 @@ function waitTabComplete(tabId, ms) {
 }
 
 async function testApply(m) {
-  const done = (ok, detail, state) => {
-    send({ type: 'testResult', listingId: m.listingId, action: m.action, ok, detail, state: state || null });
-    if (!ok) alertPuente('Prueba real: ' + detail, { name: m.name, category: m.category });
-  };
-  if (applying) return done(false, 'Ya hay un cambio en curso');
+  const r = await applyOne(m);
+  send({ type: 'testResult', listingId: m.listingId, action: m.action, ok: r.ok, detail: r.detail, state: r.state || null });
+  if (!r.ok) alertPuente('Prueba real: ' + r.detail, { name: m.name, category: m.category });
+}
+
+// Cambia UN producto en el portal y lo verifica recargando. Devuelve { ok, detail, state, retryLater }.
+async function applyOne(m) {
+  const done = (ok, detail, state) => ({ ok, detail, state: state || null });
+  const later = detail => ({ ok: false, retryLater: true, detail });
+  if (applying) return later('Ya hay un cambio en curso');
   applying = true;
   try {
     const log = await changeLog();
-    if (log.length >= MAX_PER_HOUR) return done(false, 'Límite de ' + MAX_PER_HOUR + ' cambios por hora alcanzado');
+    if (log.length >= MAX_PER_HOUR) return later('Límite de ' + MAX_PER_HOUR + ' cambios por hora alcanzado');
     const last = log.length ? Math.max(...log) : 0;
     const wait = last + GAP_MS - Date.now();
     if (wait > 0) { status('Esperando ' + Math.ceil(wait / 1000) + ' s entre cambios…'); await new Promise(r => setTimeout(r, wait)); }
     const tab = await portalTab();
-    if (!tab) return done(false, 'No encontré la pestaña del portal abierta');
+    if (!tab) return later('No encontré la pestaña del portal abierta');
     const verbo = m.action === 'pause' ? 'Pausando' : 'Activando';
     status(verbo + ' "' + m.name + '" en ' + m.category + '…');
     const r = await ask(tab.id, { type: 'apply', category: m.category, name: m.name, action: m.action }, 60000);
@@ -177,7 +185,7 @@ async function testApply(m) {
     if (!v.ok) return done(false, 'Hice el cambio pero no pude verificarlo: ' + v.error);
     const got = v.active ? 'active' : 'paused';
     if (got !== want) return done(false, 'Después de recargar, el portal muestra "' + m.name + '" ' + (v.active ? 'ACTIVA' : 'PAUSADA') + ': no coincide. No reintento.', got);
-    done(true, (want === 'paused' ? 'Pausada' : 'Activada') + ' y verificada en el portal', got);
+    return done(true, (want === 'paused' ? 'Pausada' : 'Activada') + ' y verificada en el portal', got);
   } finally {
     applying = false;
   }

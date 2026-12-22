@@ -1,4 +1,4 @@
-EXTENSIÓN "Kiosco Pro – PedidosYa"  (versión 0.3 – etapa 3: SOLO LECTURA / SIMULACIÓN)
+EXTENSIÓN "Kiosco Pro – PedidosYa"  (versión 0.5 – simulación o real)
 =====================================================================================
 
 Qué hace
@@ -7,7 +7,8 @@ Qué hace
 - La "página puente" (peya-puente.html, abierta en Chrome) lee esas órdenes
   de Firebase y se las pasa a esta extensión.
 - La extensión mira el portal de PedidosYa (otra pestaña del mismo Chrome).
-  En esta versión NO HACE CLIC en ningún interruptor: solo lee y muestra qué haría.
+  En simulación no hace clic: muestra qué haría. En modo REAL (lo prendés vos en Kiosco Pro)
+  toca solo el interruptor y su panel, de a un producto, y verifica recargando.
 
 Instalar (una sola vez)
 -----------------------
@@ -42,4 +43,4 @@ Seguridad
 - Permisos: solo la página puente de Kiosco Pro y portal-app.pedidosya.com.
 - No llama a los servidores de PedidosYa ni lee cookies o contraseñas.
 - No toca precios, promociones, pedidos, el estado del local ni ningún botón.
-- El modo REAL (hacer clic en el interruptor) llega en la etapa 4, probando con un solo producto.
+- Límites: un producto por vez, 10 s entre cambios, máximo 20 por hora. Si algo no coincide, no reintenta: avisa.

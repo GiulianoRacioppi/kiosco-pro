@@ -14,6 +14,11 @@ let lastAction = 0;
 const done = new Set();        // órdenes ya resueltas en esta sesión (listingId:pendingAt)
 let realWarned = false;
 
+// Progreso que manda el portal mientras lee
+chrome.runtime.onMessage.addListener((m, sender) => {
+  if (m && m.type === 'progress' && sender.tab) status(m.text);
+});
+
 chrome.runtime.onConnect.addListener(p => {
   if (p.name !== 'puente') return;
   puente = p;

@@ -167,7 +167,10 @@
     const items = [];
     const warnings = [];
     let partial = false;
+    progress('Encontré ' + cats.length + ' categorías (diseño ' + layout + '): ' + cats.map(c => c.name).join(', '));
+    let n = 0;
     for (const cat of cats) {
+      progress('Leyendo "' + cat.name + '" (' + (++n) + ' de ' + cats.length + ')…');
       const p2 = sessionProblem();
       if (p2) return { ok: false, error: p2 };
       const prods = await openCategory(cat, layout);
@@ -227,6 +230,9 @@
     // Por las dudas: sacar teléfonos y mails si apareciera alguno
     return out.join('\n').replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, '[mail]').replace(/\+?\d[\d\s-]{8,}\d/g, '[número]');
   }
+
+  // Avisa el progreso: además evita que Chrome duerma la extensión en lecturas largas
+  function progress(text) { try { chrome.runtime.sendMessage({ type: 'progress', text }); } catch (_) {} }
 
   let busy = false;
   chrome.runtime.onMessage.addListener((msg, _sender, reply) => {

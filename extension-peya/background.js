@@ -47,12 +47,25 @@ async function portalTab() {
   return tabs.find(t => /menu-management/.test(t.url || '')) || tabs[0];
 }
 
-function ask(tabId, msg, timeoutMs = 90000) {
+// Si la pestaña del portal se abrió antes de instalar o recargar la extensión, no tiene
+// el lector cargado: se le carga (es el mismo portal.js de siempre) y se reintenta una vez.
+async function ask(tabId, msg, timeoutMs = 90000) {
+  let r = await askOnce(tabId, msg, timeoutMs);
+  if (!r.ok && r.noReceiver) {
+    try {
+      await chrome.scripting.executeScript({ target: { tabId }, files: ['portal.js'] });
+      r = await askOnce(tabId, msg, timeoutMs);
+    } catch (e) { r = { ok: false, error: 'No pude engancharme al portal: recargá la pestaña del portal (F5). ' + (e && e.message || '') }; }
+  }
+  return r;
+}
+
+function askOnce(tabId, msg, timeoutMs) {
   return new Promise(resolve => {
     const t = setTimeout(() => resolve({ ok: false, error: 'El portal no respondió a tiempo' }), timeoutMs);
     chrome.tabs.sendMessage(tabId, msg, r => {
       clearTimeout(t);
-      if (chrome.runtime.lastError) resolve({ ok: false, error: 'El portal no responde (recargá la pestaña del portal): ' + chrome.runtime.lastError.message });
+      if (chrome.runtime.lastError) resolve({ ok: false, noReceiver: /Receiving end|establish connection/i.test(chrome.runtime.lastError.message), error: 'El portal no responde: recargá la pestaña del portal (F5). ' + chrome.runtime.lastError.message });
       else resolve(r || { ok: false, error: 'sin respuesta' });
     });
   });

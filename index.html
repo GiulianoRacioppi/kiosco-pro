@@ -5262,7 +5262,7 @@
             // Ventanas largas: ✕ y botones fijos, y que abran desde arriba
             enhanceModals();
             // Arreglo de la factura del 30/11 (solo si la PC es la principal y sigue faltando)
-            setTimeout(() => { Promise.resolve().then(offerFacturaRepair).then(offerConteoDupRepair).catch(e => console.error(e)); }, 15000);
+            setTimeout(() => { Promise.resolve().then(offerFacturaRepair).then(offerConteoDupRepair).then(offerLecheRepair).catch(e => console.error(e)); }, 15000);
 
             // Inventory form handler
             const invForm = document.getElementById('add-inventory-form');
@@ -16912,6 +16912,23 @@
                 newUnitCost = costValue;
                 totalCost = qty * newUnitCost;
                 qtyBags = qty;
+            }
+
+            // Por peso: si el costo queda 5 veces más caro o más barato que antes, casi seguro se
+            // confundieron gramos con kilos/litros (dic 2026: 12 litros de leche cargados como 12 g
+            // dejaron la leche a $1.949.000 el litro y los cafés con ganancia negativa).
+            const refCost = parseFloat(product.cost) || 0;
+            if (isWeight && refCost > 0 && newUnitCost > 0 && (newUnitCost > refCost * 5 || newUnitCost < refCost / 5) && !executeAddStock._weightOk) {
+                const per = product.weightPerUnit >= 1000 ? (product.weightPerUnit === 1000 ? 'el kilo/litro' : 'cada ' + product.weightPerUnit + ' g') : 'cada ' + product.weightPerUnit + ' g';
+                showConfirmModal('⚠️ Revisá la cantidad: cargaste ' + formatMoney(grams) + ' GRAMOS de "' + product.name + '" por $' + formatMoney(totalCost) + '.\n\n' +
+                    'Eso da $' + formatMoney(newUnitCost) + ' ' + per + ', y hasta ahora costaba $' + formatMoney(refCost) + '.\n\n' +
+                    (grams < 100 ? '¿Quisiste poner ' + formatMoney(grams) + ' kilos/litros? Entonces son ' + formatMoney(grams * 1000) + ' g.\n\n' : '') +
+                    'Aceptar = cargar igual · Cancelar = corregir').then(ok => {
+                    if (!ok) return;
+                    executeAddStock._weightOk = true;
+                    try { (window.executeAddStock || executeAddStock)(); } finally { executeAddStock._weightOk = false; }
+                });
+                return;
             }
 
             // MODO EDICIÓN: revertir la compra original antes de aplicar la corregida
@@ -37454,7 +37471,7 @@ RESULTADOS:
         function toggleMasterDevice(isMaster) {
             localStorage.setItem('kioscopro-is-master', isMaster ? '1' : '0');
             try { if (window.kioscoDesktop && window.kioscoDesktop.setMaster) window.kioscoDesktop.setMaster(isMaster).catch(() => {}); } catch (_) {}
-            if (isMaster) setTimeout(() => { Promise.resolve().then(offerFacturaRepair).then(offerConteoDupRepair).catch(e => console.error(e)); }, 800);
+            if (isMaster) setTimeout(() => { Promise.resolve().then(offerFacturaRepair).then(offerConteoDupRepair).then(offerLecheRepair).catch(e => console.error(e)); }, 800);
             // Cambió el rol: lo que se sabía de la nube ya no aplica
             resetFirebaseUploadState();
             firebaseDownloadCache.clear();
@@ -37543,6 +37560,84 @@ RESULTADOS:
                 if (product) items.push({ kind: 'loss', rec: l, product, delta: m ? -m.delta : 0 });
             });
             return items;
+        }
+
+        // ===== Arreglo puntual: leche del 19/12/2026 =====
+        // Se cargaron 12 litros como 12 g por $23.388: el lote quedó con 0,012 "litros" a $1.949.000 c/u
+        // y el costo de referencia de la leche también. Los cafés con leche vendidos después tomaron ese
+        // costo (los compuestos usan product.cost) y la ganancia quedó en negativo.
+        // Arreglo: lote a 12 litros a $1.949, costo de referencia $1.949, y a las ventas de cafés hechas
+        // después se les resta lo que se les sumó de más por la leche (costo y ganancia). No mueve plata.
+        const LECHE_REPAIR = { productId: 'PROD-1779187800956', batchId: 'BATCH-1797831562480-9fatd', from: 1797831562480, wrongCost: 1949000, rightCost: 1949, rightStock: 12 };
+        function computeLecheRepair() {
+            const R = LECHE_REPAIR;
+            const leche = (appState.inventory || []).find(p => p.id === R.productId);
+            if (!leche) return null;
+            const batch = (leche.batches || []).find(b => b.id === R.batchId && (parseFloat(b.cost) || 0) > 100000);
+            const refWrong = (parseFloat(leche.cost) || 0) > 100000;
+            const comps = (appState.inventory || []).filter(p => p.isComposite && (p.components || []).some(c => c.productId === R.productId));
+            const sales = [];
+            (appState.sales || []).forEach(s => {
+                if (!(s.timestamp >= R.from) || !Array.isArray(s.items)) return;
+                (s.items || []).forEach((it, idx) => {
+                    const p = comps.find(c => c.id === it.productId);
+                    if (!p) return;
+                    const q = parseFloat(p.components.find(c => c.productId === R.productId).quantity) || 0;
+                    const extraPerUnit = q * (R.wrongCost - R.rightCost);
+                    // solo si el costo grabado todavía tiene el error
+                    if ((parseFloat(it.cost) || 0) >= extraPerUnit * 0.9) sales.push({ saleId: s.id, idx, name: it.name, qty: it.quantity, extraPerUnit, date: s.date });
+                });
+            });
+            if (!batch && !refWrong && !sales.length) return null;
+            return { leche, batch, refWrong, sales };
+        }
+        async function offerLecheRepair() {
+            if (!isMasterDevice()) return;
+            const r = computeLecheRepair();
+            if (!r) return;
+            const total = r.sales.reduce((s, x) => s + x.extraPerUnit * x.qty, 0);
+            const lines = r.sales.map(x => '• ' + x.date.split('-').reverse().join('/') + ' ' + x.name + ' ×' + x.qty + ': −$' + formatMoney(x.extraPerUnit * x.qty) + ' de costo').join('\n');
+            const ok = await showConfirmModal('⚠️ La leche del 19/12 se cargó como 12 GRAMOS por $23.388 (quedó a $1.949.000 el litro).\n\n' +
+                'Por eso los cafés con leche vendidos después dan ganancia negativa (por eso ves la ganancia de hoy en rojo).\n\n¿Lo corrijo?\n' +
+                (r.batch ? '• Lote de leche del 19/12: 12 litros a $1.949 el litro\n' : '') +
+                (r.refWrong ? '• Costo de la leche: $1.949 el litro\n' : '') +
+                (r.sales.length ? lines + '\n(Ganancia +$' + formatMoney(total) + ' en total)\n' : '') +
+                '\nNo mueve plata: lo que pagaste ($23.388) ya estaba bien.');
+            if (!ok) return;
+            const again = computeLecheRepair();
+            if (!again) return;
+            const R = LECHE_REPAIR;
+            const leche = (appState.inventory || []).find(p => p.id === R.productId);
+            if (again.batch && leche) {
+                const b = leche.batches.find(x => x.id === R.batchId);
+                const before = getProductStock(leche);
+                // lo que ya se usó de ese lote se mantiene usado
+                const used = Math.max(0, (parseFloat(b.initialStock) || 0.012) - (parseFloat(b.stock) || 0));
+                b.cost = R.rightCost;
+                b.initialStock = R.rightStock;
+                b.stock = Math.max(0, R.rightStock - used);
+                leche.stock = getProductStock(leche);
+                leche.updatedAt = new Date().toISOString();
+                recordStockMovement(leche.id, getProductStock(leche) - before, 'purchase', R.batchId, 'Corrección: 12 litros cargados como 12 g');
+            }
+            if (leche && (parseFloat(leche.cost) || 0) > 100000) leche.cost = R.rightCost;
+            let fixed = 0;
+            again.sales.forEach(x => {
+                const s = (appState.sales || []).find(y => y.id === x.saleId);
+                const it = s && s.items && s.items[x.idx];
+                if (!it) return;
+                it.cost = Math.round(((parseFloat(it.cost) || 0) - x.extraPerUnit) * 100) / 100;
+                if (Array.isArray(it.batchBreakdown)) it.batchBreakdown.forEach(bb => { if (bb.isComposite && (bb.cost || 0) >= x.extraPerUnit * 0.9) bb.cost = Math.round((bb.cost - x.extraPerUnit) * 100) / 100; });
+                s.profit = Math.round(((parseFloat(s.profit) || 0) + x.extraPerUnit * x.qty) * 100) / 100;
+                s.costFixedAt = Date.now();
+                s.priceEditedAt = Date.now(); // para que en la fusión gane esta versión
+                fixed++;
+            });
+            saveToLocalStorage();
+            renderAll();
+            syncToFirebase(true, {}, { full: true });
+            console.log('🔧 Arreglo leche 19/12:', fixed, 'renglones de venta');
+            showNotification('✅ Leche corregida' + (fixed ? ' y ' + fixed + ' venta(s) de café con el costo bien' : ''), 'success', 8000);
         }
 
         async function offerConteoDupRepair() {

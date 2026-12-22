@@ -52,6 +52,16 @@
     <h2>Cola de cambios <span id="q-count" class="muted"></span></h2>
     <div id="queue"></div>
   </section>
+  <section class="card" style="grid-column:1/-1;border:2px solid #fa0050">
+    <h2>Prueba real con UN producto</h2>
+    <p class="muted">Toca de verdad el interruptor en el portal (y la ventana "Hasta que lo vuelva a activar" al pausar). Después recarga el portal y verifica. El automático sigue en simulación.</p>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+      <select id="test-listing" style="font:inherit;padding:8px;border-radius:10px;border:1px solid #ccc;min-width:320px"></select>
+      <button class="primary" onclick="testApply('pause')">Pausar en el portal</button>
+      <button class="ghost" onclick="testApply('activate')">Activar en el portal</button>
+    </div>
+    <p id="test-msg" class="muted"></p>
+  </section>
   <section class="card" style="grid-column:1/-1">
     <h2>Últimos movimientos</h2>
     <div id="events"></div>
@@ -167,7 +177,8 @@ window.addEventListener('message', async ev => {
   else if (m.type === 'catalog') await onCatalog(m.items || [], m.warnings || [], !!m.partial);
   else if (m.type === 'alert') { showAlert(m.text); addEvent({ type: 'alerta', name: m.name || '', category: m.category || '', by: 'auto', result: 'error', detail: m.text }); }
   else if (m.type === 'diag') { await copyText(m.text); $('action-msg').textContent = '✔ Diagnóstico copiado (' + m.text.length + ' caracteres). Pegalo en el chat con Claude.'; }
-  else if (m.type === 'status') { $('action-msg').textContent = m.text; }
+  else if (m.type === 'status') { $('action-msg').textContent = m.text; if (testing) $('test-msg').textContent = m.text; }
+  else if (m.type === 'testResult') await onTestResult(m);
 });
 setInterval(() => {
   if (Date.now() - extAlive > 60000) { $('st-ext').textContent = 'Extensión: no detectada'; $('st-ext').className = 'pill bad'; }
@@ -242,6 +253,37 @@ async function onCatalog(items, warnings, partial) {
   $('action-msg').textContent = '✔ ' + items.length + ' publicaciones leídas (' + added + ' nuevas, ' + missing + ' que ya no están).' + (warnings.length ? ' Avisos: ' + warnings.join(' · ') : '');
 }
 
+// ---------- Prueba real con un producto ----------
+let testing = false;
+window.testApply = action => {
+  if (testing) return;
+  if (Date.now() - extAlive > 60000) { $('test-msg').textContent = '✖ La extensión no está conectada.'; return; }
+  const l = cfg && cfg.listings && cfg.listings[$('test-listing').value];
+  if (!l) { $('test-msg').textContent = 'Elegí una publicación.'; return; }
+  const verbo = action === 'pause' ? 'PAUSAR' : 'ACTIVAR';
+  if (!confirm('¿' + verbo + ' de verdad "' + l.name + '" (' + l.category + ') en el portal de PedidosYa?')) return;
+  testing = true;
+  $('test-msg').textContent = 'Enviando a la extensión… (mirá la pestaña del portal)';
+  toExt({ type: 'testApply', listingId: l.id, category: l.category, name: l.name, action });
+};
+async function onTestResult(r) {
+  testing = false;
+  $('test-msg').textContent = (r.ok ? '✔ ' : '✖ ') + r.detail;
+  const l = cfg && cfg.listings && cfg.listings[r.listingId];
+  if (!l) return;
+  const f = {};
+  if (r.state) {
+    f['listings.' + l.id + '.confirmed'] = r.state;
+    // Lo pausado a mano queda pausado: Kiosco Pro no lo reactiva solo
+    f['listings.' + l.id + '.pausedBy'] = r.state === 'paused' ? 'manual' : null;
+    f['listings.' + l.id + '.pausedSince'] = r.state === 'paused' ? Date.now() : null;
+    f['listings.' + l.id + '.pending'] = null;
+  }
+  f['listings.' + l.id + '.error'] = r.ok ? null : r.detail;
+  await update(f);
+  await addEvent({ type: r.action, listingId: l.id, name: l.name, category: l.category, by: 'manual', result: r.ok ? 'ok' : 'error', detail: 'Prueba real: ' + r.detail });
+}
+
 window.requestFetch = () => {
   if (Date.now() - extAlive > 60000) { $('action-msg').textContent = '✖ La extensión no está conectada.'; return; }
   $('action-msg').textContent = 'Leyendo el portal… (no cambies de pestaña en el portal mientras tanto)';
@@ -271,7 +313,15 @@ function showAlert(text) {
 window.clearAlert = () => { $('alert').style.display = 'none'; };
 
 // ---------- Pantalla ----------
+function renderTestSelect() {
+  const sel = $('test-listing'); const cur = sel.value;
+  const L = Object.values(cfg.listings || {}).filter(l => !l.missing).sort((a, b) => a.category.localeCompare(b.category) || a.name.localeCompare(b.name));
+  sel.innerHTML = '<option value="">— Elegí una publicación —</option>' + L.map(l => '<option value="' + esc(l.id) + '">' + esc(l.category) + ' › ' + esc(l.name) +
+    ' (' + (l.confirmed === 'active' ? 'activa' : l.confirmed === 'paused' ? 'pausada' : '?') + ')</option>').join('');
+  sel.value = cur;
+}
 function render() {
+  renderTestSelect();
   const mode = (cfg.settings && cfg.settings.mode) || 'simulacion';
   $('st-mode').textContent = mode === 'real' ? 'MODO REAL' : 'Modo simulación';
   $('st-mode').className = 'pill ' + (mode === 'real' ? 'bad' : 'warn');

@@ -258,7 +258,64 @@
     const found = prods.filter(p => p.name === clean(name));
     if (!found.length) return { ok: false, error: 'No encontré "' + name + '" dentro de "' + category + '"' };
     if (found.length > 1) return { ok: false, error: '"' + name + '" aparece más de una vez en "' + category + '"' };
-    return { ok: true, active: found[0].active, layout };
+    return { ok: true, active: found[0].active, layout, _item: found[0] };
+  }
+
+  // ---------- ETAPA 4: cambiar UN producto (solo el interruptor y su ventana) ----------
+  function dialogs() { return deepAll('[role=dialog], [role=alertdialog], dialog[open]').filter(visible); }
+  function exactIn(root, text, sel) {
+    return deepAll(sel || 'label, button, [role=radio], [role=option], [role=menuitem], li, p, span, div', root)
+      .filter(el => visible(el) && clean(textLines(el, true).join(' ')) === text);
+  }
+  function innermost(list) { return list.filter(el => !list.some(o => o !== el && el.contains(o))); }
+  async function waitFor(fn, ms) { const t0 = Date.now(); while (Date.now() - t0 < ms) { const v = fn(); if (v) return v; await sleep(250); } return fn(); }
+  async function cancelDialog(dlg) {
+    const b = innermost(exactIn(dlg, 'Cancelar', 'button, [role=button]'))[0] || deepOne('button[aria-label*="errar" i], button[aria-label*="lose" i]', dlg);
+    if (b) { b.click(); await sleep(800); }
+  }
+
+  async function apply(category, name, action) {
+    if (dialogs().length) return { ok: false, error: 'Hay una ventana abierta en el portal: cerrala a mano antes.' };
+    const r = await locate(category, name);
+    if (!r.ok) return r;
+    const it = r._item;
+    const want = action === 'pause' ? false : true;
+    if (it.active === want) return { ok: true, already: true, active: it.active };
+    // Revisar otra vez justo antes del clic: mismo producto, mismo nombre, un solo interruptor
+    if (!it.li.isConnected || productInfo(it.li).name !== clean(name)) return { ok: false, error: 'El producto cambió en pantalla antes del clic; no toqué nada' };
+    it.box.scrollIntoView({ block: 'center' });
+    await sleep(300);
+    it.box.click();                       // ÚNICO clic sobre el producto: su interruptor
+    if (action === 'activate') {
+      await sleep(1500);
+      const d = dialogs();
+      if (d.length) return { ok: false, error: 'Apareció una ventana inesperada al activar: "' + clean(textLines(d[0], true).join(' ')).slice(0, 120) + '". No toqué nada más.' };
+      return { ok: true, clicked: true };
+    }
+    // Pausar: ventana "Establecer como no disponible"
+    const dlg = await waitFor(() => dialogs()[0], 6000);
+    if (!dlg) return { ok: false, error: 'No apareció la ventana "Establecer como no disponible" (revisá el portal: el interruptor pudo haber cambiado)' };
+    const txt = clean(textLines(dlg, true).join(' '));
+    if (!/no disponible/i.test(txt) || !txt.includes(clean(name))) {
+      await cancelDialog(dlg);
+      return { ok: false, error: 'La ventana no muestra "' + name + '" (dice: "' + txt.slice(0, 160) + '"). Toqué Cancelar.' };
+    }
+    const opt = innermost(exactIn(dlg, 'Hasta que lo vuelva a activar'))[0];
+    if (!opt) { await cancelDialog(dlg); return { ok: false, error: 'No encontré la opción "Hasta que lo vuelva a activar" (la ventana dice: "' + txt.slice(0, 200) + '"). Toqué Cancelar.' }; }
+    const optClick = opt.closest('label, [role=radio], button, li') || opt;
+    optClick.click();
+    await sleep(600);
+    const radio = deepOne('input[type=radio]', optClick) || (optClick.matches('[role=radio]') ? optClick : null);
+    if (radio && !(radio.checked || radio.getAttribute('aria-checked') === 'true')) {
+      await cancelDialog(dlg);
+      return { ok: false, error: 'No quedó elegida la opción "Hasta que lo vuelva a activar". Toqué Cancelar.' };
+    }
+    const conf = innermost(exactIn(dlg, 'Confirmar', 'button, [role=button]'))[0];
+    if (!conf || conf.disabled || conf.getAttribute('aria-disabled') === 'true') { await cancelDialog(dlg); return { ok: false, error: 'El botón Confirmar no está disponible. Toqué Cancelar.' }; }
+    conf.click();
+    const closed = await waitFor(() => !dlg.isConnected || !visible(dlg), 8000);
+    if (!closed) return { ok: false, error: 'La ventana no se cerró después de Confirmar: revisá el portal' };
+    return { ok: true, clicked: true };
   }
 
   // ---------- Diagnóstico: estructura de la página, sin datos de clientes ----------
@@ -301,13 +358,13 @@
   let busy = false;
   chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
     if (msg.type === 'diag') { reply({ text: diag() }); return; }
-    if (busy) { reply({ ok: false, error: 'El portal está ocupado con otra lectura' }); return; }
+    if (busy) { reply({ ok: false, error: 'El portal está ocupado con otra tarea' }); return; }
     busy = true;
-    const job = msg.type === 'readAll' ? readAll() : msg.type === 'locate' ? locate(msg.category, msg.name) : Promise.resolve({ ok: false, error: 'orden desconocida' });
+    const job = msg.type === 'readAll' ? readAll() : msg.type === 'locate' ? locate(msg.category, msg.name).then(x => { delete x._item; return x; }) : msg.type === 'apply' ? apply(msg.category, msg.name, msg.action) : Promise.resolve({ ok: false, error: 'orden desconocida' });
     job.then(r => reply(r), e => reply({ ok: false, error: 'Error leyendo el portal: ' + (e && e.message) })).finally(() => { busy = false; });
     return true; // respuesta asíncrona
   });
 
   // Para pruebas locales
-  window.__peyaPortal = { readAll, locate, diag, categoryCandidates };
+  window.__peyaPortal = { readAll, locate, diag, categoryCandidates, apply };
 })();

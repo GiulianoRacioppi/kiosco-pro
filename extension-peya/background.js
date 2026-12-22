@@ -35,6 +35,8 @@ async function onPuenteMessage(m) {
     queue = Array.isArray(m.items) ? m.items : [];
     mode = m.mode === 'real' ? 'real' : 'simulacion';
     process();
+  } else if (m.type === 'testApply') {
+    await testApply(m);
   } else if (m.type === 'fetch') {
     await fetchCatalog();
   } else if (m.type === 'diag') {
@@ -122,5 +124,61 @@ async function process() {
     }
   } finally {
     busy = false;
+  }
+}
+
+
+// ---------- ETAPA 4: prueba real con UN producto, pedida a mano desde la página puente ----------
+const MAX_PER_HOUR = 20;
+let applying = false;
+
+async function changeLog() {
+  const s = await chrome.storage.local.get('changes');
+  return (s.changes || []).filter(t => Date.now() - t < 3600000);
+}
+
+function waitTabComplete(tabId, ms) {
+  return new Promise(resolve => {
+    const t = setTimeout(() => { chrome.tabs.onUpdated.removeListener(fn); resolve(false); }, ms);
+    function fn(id, info) { if (id === tabId && info.status === 'complete') { clearTimeout(t); chrome.tabs.onUpdated.removeListener(fn); resolve(true); } }
+    chrome.tabs.onUpdated.addListener(fn);
+  });
+}
+
+async function testApply(m) {
+  const done = (ok, detail, state) => {
+    send({ type: 'testResult', listingId: m.listingId, action: m.action, ok, detail, state: state || null });
+    if (!ok) alertPuente('Prueba real: ' + detail, { name: m.name, category: m.category });
+  };
+  if (applying) return done(false, 'Ya hay un cambio en curso');
+  applying = true;
+  try {
+    const log = await changeLog();
+    if (log.length >= MAX_PER_HOUR) return done(false, 'Límite de ' + MAX_PER_HOUR + ' cambios por hora alcanzado');
+    const last = log.length ? Math.max(...log) : 0;
+    const wait = last + GAP_MS - Date.now();
+    if (wait > 0) { status('Esperando ' + Math.ceil(wait / 1000) + ' s entre cambios…'); await new Promise(r => setTimeout(r, wait)); }
+    const tab = await portalTab();
+    if (!tab) return done(false, 'No encontré la pestaña del portal abierta');
+    const verbo = m.action === 'pause' ? 'Pausando' : 'Activando';
+    status(verbo + ' "' + m.name + '" en ' + m.category + '…');
+    const r = await ask(tab.id, { type: 'apply', category: m.category, name: m.name, action: m.action }, 60000);
+    if (!r.ok) return done(false, r.error || 'falló');
+    const want = m.action === 'pause' ? 'paused' : 'active';
+    if (r.already) return done(true, 'Ya estaba ' + (want === 'paused' ? 'pausada' : 'activa') + ' en el portal: no toqué nada', want);
+    await chrome.storage.local.set({ changes: (await changeLog()).concat(Date.now()) });
+    // Verificación: recargar, abrir la categoría y leer el estado
+    status('Hecho. Recargando el portal para verificar…');
+    await chrome.tabs.reload(tab.id);
+    await waitTabComplete(tab.id, 30000);
+    await new Promise(r2 => setTimeout(r2, 4000));
+    let v = await ask(tab.id, { type: 'locate', category: m.category, name: m.name }, 60000);
+    if (!v.ok) { await new Promise(r2 => setTimeout(r2, 4000)); v = await ask(tab.id, { type: 'locate', category: m.category, name: m.name }, 60000); }
+    if (!v.ok) return done(false, 'Hice el cambio pero no pude verificarlo: ' + v.error);
+    const got = v.active ? 'active' : 'paused';
+    if (got !== want) return done(false, 'Después de recargar, el portal muestra "' + m.name + '" ' + (v.active ? 'ACTIVA' : 'PAUSADA') + ': no coincide. No reintento.', got);
+    done(true, (want === 'paused' ? 'Pausada' : 'Activada') + ' y verificada en el portal', got);
+  } finally {
+    applying = false;
   }
 }

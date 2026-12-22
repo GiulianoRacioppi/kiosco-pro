@@ -60,7 +60,7 @@
 
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/12.9.0/firebase-app.js";
-import { getFirestore, doc, onSnapshot, updateDoc, arrayUnion } from "https://www.gstatic.com/firebasejs/12.9.0/firebase-firestore.js";
+import { getFirestore, doc, onSnapshot, updateDoc, setDoc, arrayUnion } from "https://www.gstatic.com/firebasejs/12.9.0/firebase-firestore.js";
 
 const app = initializeApp({
   apiKey: "AIzaSyBqYqLew5sf41zrQGr_GLm8d22hanNtWvg",
@@ -112,8 +112,20 @@ onSnapshot(REF, snap => {
 });
 
 async function update(fields) {
-  try { await updateDoc(REF, Object.assign({ updatedAt: Date.now() }, fields)); }
-  catch (e) { showAlert('No se pudo guardar en Firebase: ' + (e.code || e.message)); }
+  const payload = Object.assign({ updatedAt: Date.now() }, fields);
+  try { await updateDoc(REF, payload); }
+  catch (e) {
+    if (e && e.code === 'not-found') {
+      // Primera vez: el documento de PedidosYa todavía no existe. Se crea vacío
+      // (merge: no pisa nada si Kiosco Pro lo crea al mismo tiempo) y se reintenta.
+      try {
+        await setDoc(REF, { updatedAt: Date.now() }, { merge: true });
+        await updateDoc(REF, payload);
+        return;
+      } catch (e2) { e = e2; }
+    }
+    showAlert('No se pudo guardar en Firebase: ' + (e.code || e.message));
+  }
 }
 function addEvent(ev) {
   ev = Object.assign({ id: 'EV-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6), at: Date.now() }, ev);

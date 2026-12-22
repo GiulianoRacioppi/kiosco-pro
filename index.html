@@ -1201,6 +1201,11 @@
 
             <p class="px-3 pt-3 pb-1 text-[10px] font-bold text-gray-400 uppercase tracking-wider">Marketing</p>
 
+            <!-- PEDIDOSYA: catálogo con recetas, pausa automática por stock, pedidos y métricas: Solo admin -->
+            <button onclick="showSection('peya')" id="nav-peya" class="nav-btn sidebar-admin-only w-full text-left px-3 py-2 rounded-xl hover:bg-purple-50 transition flex items-center gap-2 text-gray-600 text-sm" data-section="peya">
+                <i class="fas fa-motorcycle w-4 text-xs" style="color:#fa0050"></i> PedidosYa
+            </button>
+
             <!-- PROMOCIONES: Solo admin -->
             <button onclick="showSection('promotions')" id="nav-promotions" class="nav-btn sidebar-admin-only w-full text-left px-3 py-2 rounded-xl hover:bg-purple-50 transition flex items-center gap-2 text-gray-600 text-sm" data-section="promotions">
                 <i class="fas fa-tags w-4 text-xs"></i> Promociones
@@ -4106,6 +4111,8 @@
         </div>
 
         <!-- ==================== PROMOCIONES ==================== -->
+        <div id="peya" class="section hidden space-y-4 fade-in"></div>
+
         <div id="promotions" class="section hidden space-y-6 fade-in">
             <!-- KPIs -->
             <div class="grid grid-cols-2 md:grid-cols-4 gap-4">
@@ -5542,7 +5549,7 @@
             }
             
             // Protección: colaboradores no pueden ver ciertas secciones
-            const adminOnlySections = ['sales-calendar', 'cashflow', 'analysis', 'rotation', 'capital', 'cashflow-projection', 'reports', 'billing', 'settings', 'promotions', 'clientes', 'fixed-assets', 'employees'];
+            const adminOnlySections = ['sales-calendar', 'cashflow', 'analysis', 'rotation', 'capital', 'cashflow-projection', 'reports', 'billing', 'settings', 'promotions', 'clientes', 'fixed-assets', 'employees', 'peya'];
             if (adminOnlySections.includes(sectionId) && !isAdmin()) {
                 showNotification('Acceso restringido solo para administradores', 'error');
                 sectionId = 'sell';
@@ -5630,6 +5637,7 @@
                 'billing': 'Facturación',
                 'fiados': 'Fiados',
                 'promotions': 'Promociones',
+                'peya': 'PedidosYa',
                 'discount-tickets': 'Tickets de Descuento',
                 'clientes': 'Clientes',
                 'fixed-assets': 'Equipamiento',
@@ -5672,6 +5680,7 @@
             if (sectionId === 'wholesale-purchase') {
                 renderWholesalePurchase();
             }
+            if (sectionId === 'peya' && window.peyaUI) window.peyaUI.render();
             if (sectionId === 'compras') {
                 renderCompras();
             }
@@ -8833,6 +8842,7 @@
             if (s.paymentMethod === 'fiado') return s.fiadoPaid ? 'Fiado (pagado)' : 'Fiado';
             if (s.paymentMethod === 'qr') return 'QR';
             if (s.paymentMethod === 'mercadopago') return 'Mercado Pago';
+            if (s.paymentMethod === 'pedidosya') return 'PedidosYa';
             if (s.paymentMethod === 'transfer') return 'Transferencia';
             return 'Débito';
         }
@@ -37786,6 +37796,8 @@ RESULTADOS:
             try {
                 localStorage.setItem('kioscopro-data', JSON.stringify(appState));
                 markLocalWrite();
+                // PedidosYa: recalcular qué publicaciones pausar/activar con el stock nuevo
+                try { if (window.peyaOnStateChange) window.peyaOnStateChange(); } catch (_) {}
             } catch (e) {
                 const esCuota = e && (e.name === 'QuotaExceededError' || e.code === 22 || /quota/i.test(e.message || ''));
                 if (!esCuota) throw e;
@@ -39691,6 +39703,824 @@ RESULTADOS:
             <button onclick="closeCloudBackupsModal()" class="w-full bg-gray-200 text-gray-700 py-3 rounded-xl font-bold">Cerrar</button>
         </div>
     </div>
+    <!-- ==================== MÓDULO PEDIDOSYA ====================
+         Sección "PedidosYa": publicaciones con receta (qué artículos consume cada una),
+         reserva por artículo, pausa/activación automática según stock (la aplica la
+         extensión de Chrome extension-peya en el portal), carga y anulación de pedidos.
+         Todo lo propio vive en el documento kioscos/peyaConfig (como percentSettings),
+         fuera de la sincronización grande. Los pedidos se guardan como ventas normales
+         con channel:'pedidosya' (paymentMethod 'pedidosya': no suma a caja ni a cuenta). -->
+    <script>
+    (function () {
+        'use strict';
+
+        // PEYA-CORE-START  (lógica pura: sin DOM ni Firebase; se prueba en Node)
+        const PEYA_DEFAULT_COMMISSIONS = [
+            { from: '2000-01-01', pct: 10 },
+            { from: '2027-01-08', pct: 23 }
+        ];
+
+        // Id estable de una publicación: categoría + nombre EXACTOS (respeta acentos y
+        // mayúsculas: "Panaderia" y "Panadería" son distintas).
+        function peyaListingId(category, name) {
+            const s = String(category) + '\u241F' + String(name);
+            let h1 = 0x811c9dc5, h2 = 0x01000193;
+            for (let i = 0; i < s.length; i++) {
+                const c = s.charCodeAt(i);
+                h1 = Math.imul(h1 ^ c, 16777619) >>> 0;
+                h2 = Math.imul(h2 + c, 2246822519) >>> 0;
+            }
+            return 'L' + h1.toString(36) + h2.toString(36);
+        }
+
+        // ¿Alcanza el stock para tener la publicación activa?
+        // Regla: para TODOS los artículos de la receta, stock >= consume + reserva.
+        function peyaEvaluate(listing, stockOf, reserves) {
+            if (!listing || !listing.linked || !Array.isArray(listing.recipe) || listing.recipe.length === 0) {
+                return { linked: false, ok: false, missing: [] };
+            }
+            const missing = [];
+            for (const line of listing.recipe) {
+                const need = (parseFloat(line.qty) || 0) + (parseFloat((reserves || {})[line.productId]) || 0);
+                const have = stockOf(line.productId);
+                if (!(have >= need)) missing.push({ productId: line.productId, have, need });
+            }
+            return { linked: true, ok: missing.length === 0, missing };
+        }
+
+        // Qué cambios hay que pedirle al portal. Reglas:
+        //  - Lo pausado a mano (pausedBy 'manual') no se reactiva solo.
+        //  - Solo se reactiva lo que pausó el control automático (pausedBy 'auto').
+        //  - Algo pausado por fuera (pausedBy vacío y confirmado pausado) no se toca.
+        //  - Sin enlazar, sin control automático o con un cambio en curso: no se toca.
+        //  - Orden: primero lo pedido a mano, después pausas, después activaciones.
+        function peyaPlan(config, stockOf) {
+            const out = [];
+            const listings = Object.values((config && config.listings) || {});
+            const reserves = (config && config.reserves) || {};
+            for (const l of listings) {
+                if (l.pending) {
+                    if (l.pending.by === 'manual') out.push({ listingId: l.id, action: l.pending.action, by: 'manual', already: true });
+                    continue;
+                }
+                if (!config.settings || !config.settings.auto) continue;
+                if (!l.linked || l.auto === false || l.missing) continue;
+                const ev = peyaEvaluate(l, stockOf, reserves);
+                if (!ev.ok && l.confirmed === 'active') out.push({ listingId: l.id, action: 'pause', by: 'auto' });
+                else if (ev.ok && l.confirmed === 'paused' && l.pausedBy === 'auto') out.push({ listingId: l.id, action: 'activate', by: 'auto' });
+            }
+            const rank = x => (x.by === 'manual' ? 0 : 10) + (x.action === 'pause' ? 0 : 1);
+            return out.sort((a, b) => rank(a) - rank(b));
+        }
+
+        // Estado para mostrar
+        function peyaStatus(l, ev) {
+            if (l.missing) return { key: 'missing', label: 'No está en el portal' };
+            if (!l.linked) return { key: 'unlinked', label: 'Sin enlazar' };
+            if (l.error) return { key: 'error', label: 'Error' };
+            if (l.pending) return { key: 'pending', label: 'Cambiando...' };
+            if (l.confirmed === 'active') return { key: 'active', label: 'Activa' };
+            if (l.confirmed === 'paused') {
+                if (l.pausedBy === 'manual') return { key: 'paused-manual', label: 'Pausada a mano' };
+                if (l.pausedBy === 'auto') return { key: 'paused-auto', label: 'Pausada automática' };
+                return { key: 'paused-other', label: 'Pausada (desde el portal)' };
+            }
+            return { key: 'unknown', label: 'Sin confirmar' };
+        }
+
+        // Unidades de cada artículo que consume un pedido
+        function peyaOrderNeeds(lines, listings) {
+            const needs = {};
+            for (const ln of lines) {
+                const l = listings[ln.listingId];
+                if (!l || !l.linked) continue;
+                for (const r of l.recipe) {
+                    needs[r.productId] = (needs[r.productId] || 0) + (parseFloat(r.qty) || 0) * (parseFloat(ln.qty) || 0);
+                }
+            }
+            return needs;
+        }
+
+        // Faltantes de un pedido contra el stock actual
+        function peyaShortfalls(needs, stockOf) {
+            const out = [];
+            for (const [productId, need] of Object.entries(needs)) {
+                const have = stockOf(productId);
+                if (need > have) out.push({ productId, need, have, missing: Math.round((need - have) * 1000) / 1000 });
+            }
+            return out;
+        }
+
+        // % de comisión vigente en una fecha (YYYY-MM-DD)
+        function peyaCommissionPct(dateISO, commissions) {
+            const list = (commissions && commissions.length ? commissions : PEYA_DEFAULT_COMMISSIONS)
+                .slice().sort((a, b) => (a.from < b.from ? -1 : 1));
+            let pct = list[0] ? list[0].pct : 0;
+            for (const c of list) if (c.from <= dateISO) pct = c.pct;
+            return pct;
+        }
+
+        // Reparte la plata de una línea entre los artículos de su receta, según costo
+        // (o en partes iguales por unidad si falta algún costo).
+        function peyaAllocate(lineTotal, recipe, qty, costOf) {
+            const units = recipe.map(r => (parseFloat(r.qty) || 0) * qty);
+            const costs = recipe.map((r, i) => (costOf(r.productId) || 0) * units[i]);
+            const totalCost = costs.reduce((s, c) => s + c, 0);
+            const totalUnits = units.reduce((s, u) => s + u, 0) || 1;
+            const useCost = totalCost > 0 && costs.every(c => c > 0);
+            return recipe.map((r, i) => {
+                const share = useCost ? costs[i] / totalCost : units[i] / totalUnits;
+                const money = lineTotal * share;
+                return { productId: r.productId, units: units[i], unitPrice: units[i] > 0 ? money / units[i] : 0 };
+            });
+        }
+        // PEYA-CORE-END
+
+        // ==================== ESTADO Y NUBE ====================
+        const PEYA_DOC = 'peyaConfig';
+        const PEYA_LOCAL = 'kioscopro-peya';
+        const FS = 'https://www.gstatic.com/firebasejs/12.9.0/firebase-firestore.js';
+
+        let cfg = loadLocal();
+        let listener = null;
+        let tab = 'catalogo';
+        let extConnected = false;
+        let orderLines = [];
+        let editing = null; // listing en el editor
+
+        function emptyConfig() {
+            return {
+                listings: {}, reserves: {}, events: [],
+                settings: { auto: false, mode: 'simulacion', commissions: PEYA_DEFAULT_COMMISSIONS.slice(), commissionIva: null, commissionBase: null },
+                updatedAt: 0
+            };
+        }
+        function normalize(c) {
+            const e = emptyConfig();
+            c = c || {};
+            return {
+                listings: c.listings && typeof c.listings === 'object' ? c.listings : {},
+                reserves: c.reserves && typeof c.reserves === 'object' ? c.reserves : {},
+                events: Array.isArray(c.events) ? c.events : [],
+                settings: Object.assign(e.settings, c.settings || {}),
+                updatedAt: parseInt(c.updatedAt) || 0
+            };
+        }
+        function loadLocal() {
+            try { return normalize(JSON.parse(localStorage.getItem(PEYA_LOCAL) || 'null')); } catch (_) { return emptyConfig(); }
+        }
+        function saveLocal() { try { localStorage.setItem(PEYA_LOCAL, JSON.stringify(cfg)); } catch (_) {} }
+
+        // Escrituras por campo (updateDoc con rutas) para que dos dispositivos no se pisen
+        async function cloudUpdate(fields) {
+            cfg.updatedAt = Date.now();
+            saveLocal();
+            if (!window.db) return;
+            try {
+                const { doc, setDoc, updateDoc } = await import(FS);
+                const ref = doc(window.db, 'kioscos', PEYA_DOC);
+                const payload = Object.assign({ updatedAt: cfg.updatedAt }, fields);
+                try { await updateDoc(ref, payload); }
+                catch (e) {
+                    if (e && e.code === 'not-found') await setDoc(ref, JSON.parse(JSON.stringify(cfg)));
+                    else throw e;
+                }
+            } catch (e) {
+                console.error('PedidosYa: no se pudo guardar en la nube', e);
+                showNotification('⚠️ PedidosYa: no se pudo guardar en la nube (' + (e.code || e.message) + ')', 'warning', 6000);
+            }
+        }
+        function saveListing(l) { cfg.listings[l.id] = l; return cloudUpdate({ ['listings.' + l.id]: JSON.parse(JSON.stringify(l)) }); }
+        function saveReserves() { return cloudUpdate({ reserves: cfg.reserves }); }
+        function saveSettings() { return cloudUpdate({ settings: cfg.settings }); }
+        async function addEvent(ev) {
+            ev = Object.assign({ id: 'EV-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6), at: Date.now() }, ev);
+            cfg.events.push(ev);
+            if (cfg.events.length > 3000) cfg.events = cfg.events.slice(-2500);
+            saveLocal();
+            if (!window.db) return;
+            try {
+                const { doc, updateDoc, arrayUnion } = await import(FS);
+                await updateDoc(doc(window.db, 'kioscos', PEYA_DOC), { events: arrayUnion(ev), updatedAt: Date.now() });
+            } catch (e) { console.warn('PedidosYa: evento no subido', e); }
+        }
+
+        async function startListener() {
+            if (listener) return;
+            if (!window.db) { setTimeout(startListener, 3000); return; }
+            try {
+                const { doc, onSnapshot } = await import(FS);
+                listener = onSnapshot(doc(window.db, 'kioscos', PEYA_DOC), (snap) => {
+                    if (!snap.exists()) {
+                        // Primera vez: lo sube el principal (o quien ya tenga algo cargado)
+                        if (isMasterDevice() || Object.keys(cfg.listings).length) cloudUpdate({});
+                        return;
+                    }
+                    if (snap.metadata.hasPendingWrites) return;
+                    cfg = normalize(snap.data());
+                    saveLocal();
+                    scheduleEvaluate();
+                    if (currentSection === 'peya') render();
+                }, (err) => console.error('PedidosYa: error escuchando', err));
+            } catch (e) {
+                console.error('PedidosYa: no se pudo iniciar la escucha', e);
+                setTimeout(startListener, 10000);
+            }
+        }
+
+        // ==================== STOCK ====================
+        function activeProducts() {
+            try { return getActiveInventory(); } catch (_) { return appState.inventory || []; }
+        }
+        function productById(id) { return (appState.inventory || []).find(p => p.id === id) || null; }
+        function stockOf(id) { const p = productById(id); return p ? getProductStock(p) : 0; }
+        function costOf(id) { const p = productById(id); return p ? (parseFloat(p.cost) || 0) : 0; }
+        function productName(id) { const p = productById(id); return p ? p.name : '(artículo borrado)'; }
+
+        // Se llama en cada guardado de Kiosco Pro (venta, compra, ajuste, merma, sync...)
+        let evalTimer = null;
+        function scheduleEvaluate() {
+            clearTimeout(evalTimer);
+            evalTimer = setTimeout(evaluate, 600);
+        }
+        window.peyaOnStateChange = scheduleEvaluate;
+
+        let lastPlanSig = '';
+        function evaluate() {
+            if (currentSection === 'peya') render();
+            // Solo el principal decide pausas automáticas (el stock "manda" ahí)
+            if (!isMasterDevice()) return;
+            const plan = peyaPlan(cfg, stockOf).filter(p => !p.already);
+            const sig = JSON.stringify(plan);
+            if (sig === lastPlanSig) return;
+            lastPlanSig = sig;
+            plan.forEach(p => {
+                const l = cfg.listings[p.listingId];
+                if (!l || l.pending) return;
+                l.pending = { action: p.action, by: 'auto', at: Date.now() };
+                l.error = null;
+                saveListing(l);
+                addEvent({ type: p.action, listingId: l.id, name: l.name, category: l.category, by: 'auto', result: 'pendiente',
+                    detail: describeStock(l) });
+            });
+            window.dispatchEvent(new CustomEvent('peya-queue', { detail: peyaQueue() }));
+        }
+
+        function describeStock(l) {
+            return (l.recipe || []).map(r => productName(r.productId) + ': ' + fmtQty(stockOf(r.productId)) + ' (necesita ' + fmtQty((parseFloat(r.qty) || 0) + (parseFloat(cfg.reserves[r.productId]) || 0)) + ')').join(' · ');
+        }
+        function fmtQty(n) { return (Math.round((parseFloat(n) || 0) * 1000) / 1000).toLocaleString('es-AR'); }
+
+        // Cola de órdenes para la extensión (lo pedido a mano primero, pausas antes que activaciones)
+        function peyaQueue() {
+            const rank = l => (l.pending.by === 'manual' ? 0 : 10) + (l.pending.action === 'pause' ? 0 : 1);
+            return Object.values(cfg.listings).filter(l => l.pending).sort((a, b) => rank(a) - rank(b) || a.pending.at - b.pending.at)
+                .map(l => ({ listingId: l.id, category: l.category, name: l.name, action: l.pending.action, by: l.pending.by, at: l.pending.at }));
+        }
+
+        // La extensión confirma (o no) lo que leyó en el portal después del cambio.
+        // state: 'active' | 'paused' | null; ok=false => Error (no se reintenta).
+        function confirmFromPortal(listingId, ok, state, detail) {
+            const l = cfg.listings[listingId];
+            if (!l) return;
+            const p = l.pending;
+            if (ok && p) {
+                l.confirmed = state;
+                if (state === 'paused') l.pausedBy = p.by;
+                else l.pausedBy = null;
+                l.pending = null;
+                l.error = null;
+                l.pausedSince = state === 'paused' ? Date.now() : null;
+            } else {
+                l.error = detail || 'El portal no confirmó el cambio';
+            }
+            saveListing(l);
+            addEvent({ type: p ? p.action : 'check', listingId, name: l.name, category: l.category, by: p ? p.by : 'auto',
+                result: ok ? 'ok' : 'error', detail: detail || '' });
+            if (currentSection === 'peya') render();
+        }
+
+        // API para la extensión (etapa 3). Kiosco Pro no llama a PedidosYa: la extensión sí.
+        window.peyaBridge = {
+            hello() { extConnected = true; if (currentSection === 'peya') render(); return { settings: cfg.settings }; },
+            bye() { extConnected = false; if (currentSection === 'peya') render(); },
+            queue: peyaQueue,
+            confirm: confirmFromPortal
+        };
+
+        // ==================== ACCIONES ====================
+        async function toggleListing(id) {
+            const l = cfg.listings[id];
+            if (!l || !l.linked) { showNotification('Enlazá la publicación primero', 'warning'); return; }
+            if (l.pending) { showNotification('Ya hay un cambio en curso para esta publicación', 'info'); return; }
+            const isActive = l.confirmed === 'active';
+            if (!isActive) {
+                const ev = peyaEvaluate(l, stockOf, cfg.reserves);
+                if (!ev.ok) {
+                    const lines = ev.missing.map(m => '• ' + productName(m.productId) + ': hay ' + fmtQty(m.have) + ', necesita ' + fmtQty(m.need)).join('\n');
+                    if (!(await showConfirmModal('⚠️ No hay stock suficiente para "' + l.name + '":\n' + lines + '\n\n¿Activarla igual?'))) return;
+                }
+            }
+            l.pending = { action: isActive ? 'pause' : 'activate', by: 'manual', at: Date.now() };
+            l.error = null;
+            await saveListing(l);
+            addEvent({ type: l.pending.action, listingId: l.id, name: l.name, category: l.category, by: 'manual', result: 'pendiente' });
+            window.dispatchEvent(new CustomEvent('peya-queue', { detail: peyaQueue() }));
+            render();
+        }
+
+        async function cancelPending(id) {
+            const l = cfg.listings[id];
+            if (!l || !l.pending) return;
+            addEvent({ type: l.pending.action, listingId: l.id, name: l.name, category: l.category, by: l.pending.by, result: 'cancelado' });
+            l.pending = null; l.error = null;
+            lastPlanSig = '';
+            await saveListing(l);
+            render();
+        }
+
+        async function setAuto(on) {
+            cfg.settings.auto = !!on;
+            lastPlanSig = '';
+            await saveSettings();
+            scheduleEvaluate();
+            render();
+        }
+        async function setMode(mode) {
+            if (mode === 'real' && !(await showConfirmModal('¿Pasar a modo REAL?\n\nLa extensión va a hacer clic de verdad en el portal de PedidosYa.'))) return;
+            cfg.settings.mode = mode;
+            await saveSettings();
+            render();
+        }
+
+        // ---- Editor de enlaces ----
+        function openEditor(id) {
+            const l = cfg.listings[id];
+            if (!l) return;
+            editing = JSON.parse(JSON.stringify(l));
+            if (!Array.isArray(editing.recipe)) editing.recipe = [];
+            if (!editing.recipe.length) editing.recipe.push({ productId: '', qty: 1 });
+            renderEditor();
+        }
+        function closeEditor() { editing = null; const m = document.getElementById('peya-editor'); if (m) m.remove(); }
+        async function saveEditor() {
+            const lines = editing.recipe.filter(r => r.productId && (parseFloat(r.qty) || 0) > 0);
+            if (!lines.length) { showNotification('Elegí al menos un artículo con cantidad', 'error'); return; }
+            const l = cfg.listings[editing.id];
+            l.recipe = lines.map(r => ({ productId: r.productId, qty: parseFloat(r.qty) }));
+            l.linked = true;
+            l.auto = editing.auto !== false;
+            await saveListing(l);
+            // Reservas por artículo (valen para todas las publicaciones que lo usan)
+            document.querySelectorAll('#peya-editor [data-reserve]').forEach(inp => {
+                const v = parseFloat(inp.value);
+                cfg.reserves[inp.dataset.reserve] = isNaN(v) || v < 0 ? 0 : v;
+            });
+            await saveReserves();
+            closeEditor();
+            lastPlanSig = '';
+            scheduleEvaluate();
+            render();
+            showNotification('Publicación enlazada', 'success');
+        }
+
+        // Alta manual (provisoria, hasta tener "Traer productos" con la extensión)
+        async function addManual() {
+            const cat = document.getElementById('peya-new-cat').value.trim();
+            const name = document.getElementById('peya-new-name').value.trim();
+            const price = parseFloat(document.getElementById('peya-new-price').value) || 0;
+            if (!cat || !name) { showNotification('Completá categoría y nombre exactos', 'error'); return; }
+            const id = peyaListingId(cat, name);
+            if (cfg.listings[id]) { showNotification('Esa publicación ya existe', 'warning'); return; }
+            await saveListing({ id, category: cat, name, price, linked: false, recipe: [], auto: true,
+                confirmed: null, pausedBy: null, pending: null, error: null, missing: false, createdAt: Date.now() });
+            render();
+            openEditor(id);
+        }
+
+        // Lista que trae la extensión del portal (solo lectura). Nuevas o renombradas
+        // quedan "sin enlazar"; las que ya no aparecen se marcan y no se tocan.
+        async function importFromPortal(items) {
+            const seen = new Set();
+            let added = 0;
+            for (const it of items || []) {
+                const id = peyaListingId(it.category, it.name);
+                seen.add(id);
+                const l = cfg.listings[id];
+                const state = it.active === true ? 'active' : it.active === false ? 'paused' : null;
+                if (!l) {
+                    added++;
+                    await saveListing({ id, category: it.category, name: it.name, price: parseFloat(it.price) || 0, linked: false, recipe: [], auto: true,
+                        confirmed: state, pausedBy: null, pending: null, error: null, missing: false, createdAt: Date.now() });
+                } else {
+                    l.price = parseFloat(it.price) || l.price;
+                    l.missing = false;
+                    if (!l.pending && state) {
+                        if (state === 'active' && l.confirmed !== 'active') l.pausedBy = null;
+                        l.confirmed = state;
+                    }
+                    await saveListing(l);
+                }
+            }
+            for (const l of Object.values(cfg.listings)) {
+                if (!seen.has(l.id) && !l.missing) { l.missing = true; await saveListing(l); }
+            }
+            render();
+            return { added, total: (items || []).length };
+        }
+        window.peyaBridge.importFromPortal = importFromPortal;
+
+        // ==================== PEDIDOS ====================
+        function peyaSales() { return (appState.sales || []).filter(s => s.channel === 'pedidosya'); }
+
+        function readOrderForm() {
+            const number = (document.getElementById('peya-order-number').value || '').trim();
+            const discount = parseFloat(document.getElementById('peya-order-discount').value) || 0;
+            const lines = orderLines.filter(l => l.listingId && (parseFloat(l.qty) || 0) > 0)
+                .map(l => ({ listingId: l.listingId, qty: parseFloat(l.qty), price: parseFloat(l.price) || 0 }));
+            return { number, discount, lines };
+        }
+
+        async function submitOrder() {
+            if (!isMasterDevice()) {
+                showNotification('Los pedidos de PedidosYa se cargan desde la compu principal (en los demás dispositivos el stock se reemplaza con el de la principal y el descuento se perdería).', 'error', 9000);
+                return;
+            }
+            const f = readOrderForm();
+            if (!f.number) { showNotification('Poné el número de pedido', 'error'); return; }
+            if (!f.lines.length) { showNotification('Agregá al menos una publicación', 'error'); return; }
+            if (peyaSales().some(s => s.peya && String(s.peya.orderNumber) === f.number)) {
+                showNotification('❌ El pedido ' + f.number + ' ya está cargado', 'error', 6000);
+                return;
+            }
+            const unlinked = f.lines.filter(ln => !(cfg.listings[ln.listingId] || {}).linked);
+            if (unlinked.length) { showNotification('Hay publicaciones sin enlazar en el pedido', 'error'); return; }
+
+            const needs = peyaOrderNeeds(f.lines, cfg.listings);
+            const shorts = peyaShortfalls(needs, stockOf);
+            if (shorts.length) {
+                const msg = shorts.map(s => '• ' + productName(s.productId) + ': FALTAN ' + fmtQty(s.missing) + ' (hay ' + fmtQty(s.have) + ', el pedido usa ' + fmtQty(s.need) + ')').join('\n');
+                playAlarm();
+                if (!(await showConfirmModal('🚨 STOCK INSUFICIENTE para el pedido ' + f.number + ':\n\n' + msg + '\n\n¿Cargarlo igual? Se descuenta lo que hay (queda en 0) y el faltante queda anotado en el pedido.'))) return;
+            }
+            const missingCost = Object.keys(needs).filter(id => !(costOf(id) > 0));
+
+            // Artículos (como un carrito) con la plata repartida según costo
+            const byProduct = {};
+            const listingsInfo = [];
+            for (const ln of f.lines) {
+                const l = cfg.listings[ln.listingId];
+                listingsInfo.push({ listingId: l.id, category: l.category, name: l.name, qty: ln.qty, price: ln.price,
+                    recipe: l.recipe.map(r => ({ productId: r.productId, qty: r.qty })) });
+                for (const a of peyaAllocate(ln.price * ln.qty, l.recipe, ln.qty, costOf)) {
+                    const b = byProduct[a.productId] || (byProduct[a.productId] = { units: 0, money: 0 });
+                    b.units += a.units;
+                    b.money += a.unitPrice * a.units;
+                }
+            }
+            const before = {};
+            Object.keys(byProduct).forEach(id => { before[id] = stockOf(id); });
+            const items = Object.entries(byProduct).map(([productId, b]) => {
+                const p = productById(productId);
+                const qty = Math.min(b.units, before[productId]); // no se puede descontar lo que no hay
+                const unitPrice = b.units > 0 ? b.money / b.units : 0;
+                return { productId, name: p ? p.name : productId, quantity: qty, orderedQuantity: b.units, price: unitPrice };
+            }).filter(i => i.quantity > 0);
+
+            // Costo FIFO antes de descontar (igual que una venta normal)
+            for (const item of items) {
+                const p = productById(item.productId);
+                const breakdown = getFifoBatchBreakdown(p, item.quantity);
+                const tc = breakdown.reduce((s, b) => s + b.quantity * b.cost, 0);
+                item.cost = item.quantity > 0 ? tc / item.quantity : 0;
+                item.batchBreakdown = breakdown;
+            }
+
+            const subtotal = f.lines.reduce((s, ln) => s + ln.price * ln.qty, 0);
+            const total = Math.max(0, subtotal - f.discount);
+            const date = formatDateISO(appState.activeDate || new Date());
+            const sale = {
+                id: 'SALE-' + Date.now(),
+                date,
+                time: new Date().toLocaleTimeString('es-ES'),
+                items: items.map(i => ({ ...i })),
+                subtotal,
+                discount: f.discount,
+                discountLabel: f.discount > 0 ? 'Descuento PedidosYa (a mi cargo)' : null,
+                promoId: null, ticketId: null, ticketNumber: null,
+                total,
+                profit: 0,
+                paymentMethod: 'pedidosya',
+                channel: 'pedidosya',
+                received: null, change: null,
+                debitFee: 0, debitFeePct: 0, qrFee: 0, qrFeePct: 0,
+                user: appState.currentUser ? appState.currentUser.name : null,
+                timestamp: Date.now(),
+                peya: {
+                    orderNumber: f.number,
+                    commissionPct: peyaCommissionPct(date, cfg.settings.commissions),
+                    listings: listingsInfo,
+                    shortfalls: shorts,
+                    missingCost
+                }
+            };
+            const { snapshot, saleWhiteTotal, saleBlackTotal, itemBreakdown } = deductStockWithSnapshot(items, sale.id, 'sale');
+            // Verificación: cada artículo tiene que haber bajado exactamente lo descontado
+            const errs = [];
+            for (const item of items) {
+                const expected = Math.round((before[item.productId] - item.quantity) * 1000) / 1000;
+                const now = Math.round(stockOf(item.productId) * 1000) / 1000;
+                if (Math.abs(now - expected) > 0.001) errs.push(item.name + ': quedó ' + now + ', esperado ' + expected);
+            }
+            if (errs.length) {
+                rollbackStockFromSnapshot(snapshot, sale.id);
+                showNotification('❌ Error al descontar stock. Pedido NO cargado:\n' + errs.join('\n'), 'error', 10000);
+                return;
+            }
+            sale.peya.deductions = items.map(i => ({ productId: i.productId, name: i.name, units: i.quantity, ordered: i.orderedQuantity,
+                before: before[i.productId], after: stockOf(i.productId) }));
+            const costTotal = items.reduce((s, i) => s + (i.batchBreakdown || []).reduce((t, b) => t + b.quantity * b.cost, 0), 0);
+            sale.profit = total - costTotal;
+            sale.invoiceBreakdown = { white: Math.round(saleWhiteTotal * 100) / 100, black: Math.round(saleBlackTotal * 100) / 100 };
+            sale.itemInvoice = (itemBreakdown || []).map(b => ({ white: Math.round((b.white || 0) * 100) / 100, black: Math.round((b.black || 0) * 100) / 100 }));
+            if (!appState.invoiceTracking) appState.invoiceTracking = { purchasedWhite: 0, purchasedBlack: 0, soldWhite: 0, soldBlack: 0, soldDebit: 0 };
+            appState.invoiceTracking.soldWhite += sale.invoiceBreakdown.white;
+            appState.invoiceTracking.soldBlack += sale.invoiceBreakdown.black;
+            // No suma a caja ni a cuenta: la plata la liquida PedidosYa después
+            appState.sales.push(sale);
+            saveToLocalStorage();
+            try { renderAll(); } catch (_) {}
+            orderLines = [];
+            showNotification('✅ Pedido ' + f.number + ' cargado' + (missingCost.length ? ' (⚠️ hay artículos sin costo cargado: la ganancia no es exacta)' : ''), missingCost.length ? 'warning' : 'success', 7000);
+            render();
+        }
+
+        async function voidOrder(saleId) {
+            const sale = (appState.sales || []).find(s => s.id === saleId && s.channel === 'pedidosya');
+            if (!sale) return;
+            if (!isMasterDevice()) { showNotification('Anulá los pedidos desde la compu principal', 'error'); return; }
+            const devolver = await showConfirmModal('¿Anular el pedido ' + sale.peya.orderNumber + '?\n\nAceptar: se DEVUELVE el stock (la comida no se hizo).\nCancelar: elegís otra opción.');
+            let merma = false;
+            if (!devolver) {
+                merma = await showConfirmModal('¿Anularlo SIN devolver el stock?\n\nUsalo si la comida ya se hizo: queda como merma.');
+                if (!merma) return;
+            }
+            if (!merma) {
+                sale.items.forEach(item => {
+                    const p = productById(item.productId);
+                    if (p) restoreProductStock(p, item.quantity, 'sale-cancelled', sale.id);
+                });
+            } else {
+                if (!appState.losses) appState.losses = [];
+                sale.items.forEach(item => {
+                    const cost = (item.batchBreakdown || []).reduce((t, b) => t + b.quantity * b.cost, 0);
+                    appState.losses.push({
+                        id: 'LOSS-' + Date.now() + '-' + Math.random().toString(36).substr(2, 5),
+                        date: formatDateISO(appState.activeDate || new Date()),
+                        productId: item.productId, productName: item.name, quantity: item.quantity, grams: null,
+                        reason: 'pedidosya-anulado', cost: Math.round(cost * 100) / 100,
+                        notes: 'Pedido PedidosYa ' + sale.peya.orderNumber + ' anulado (comida ya hecha)', timestamp: Date.now()
+                    });
+                });
+            }
+            if (appState.invoiceTracking && sale.invoiceBreakdown) {
+                appState.invoiceTracking.soldWhite -= (sale.invoiceBreakdown.white || 0);
+                appState.invoiceTracking.soldBlack -= (sale.invoiceBreakdown.black || 0);
+            }
+            const idx = appState.sales.indexOf(sale);
+            appState.sales.splice(idx, 1);
+            sale.anulada = true;
+            sale.anuladaAt = new Date().toISOString();
+            sale.peya.voidedAsWaste = merma;
+            if (!appState.salesAnuladas) appState.salesAnuladas = [];
+            appState.salesAnuladas.push(sale);
+            saveToLocalStorage();
+            try { renderAll(); } catch (_) {}
+            showNotification('Pedido ' + sale.peya.orderNumber + ' anulado' + (merma ? ' (stock como merma)' : ' (stock devuelto)'), 'success');
+            render();
+        }
+
+        function playAlarm() {
+            try {
+                const ctx = new (window.AudioContext || window.webkitAudioContext)();
+                [0, 0.3, 0.6].forEach(t => {
+                    const o = ctx.createOscillator(), g = ctx.createGain();
+                    o.type = 'square'; o.frequency.value = 880;
+                    g.gain.setValueAtTime(0.2, ctx.currentTime + t);
+                    g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + t + 0.25);
+                    o.connect(g); g.connect(ctx.destination);
+                    o.start(ctx.currentTime + t); o.stop(ctx.currentTime + t + 0.25);
+                });
+            } catch (_) {}
+        }
+        window.peyaPlayAlarm = playAlarm;
+
+        // ==================== PANTALLA ====================
+        const esc = s => escapeHtml(String(s == null ? '' : s));
+        const BADGE = {
+            active: 'bg-green-100 text-green-700', 'paused-auto': 'bg-orange-100 text-orange-700', 'paused-manual': 'bg-gray-200 text-gray-700',
+            'paused-other': 'bg-gray-200 text-gray-700', pending: 'bg-blue-100 text-blue-700', error: 'bg-red-100 text-red-700',
+            unlinked: 'bg-yellow-100 text-yellow-800', missing: 'bg-red-50 text-red-500', unknown: 'bg-gray-100 text-gray-500'
+        };
+
+        function render() {
+            const root = document.getElementById('peya');
+            if (!root) return;
+            const s = cfg.settings;
+            const tabs = [['catalogo', 'Catálogo'], ['pedido', 'Cargar pedido'], ['metricas', 'Métricas'], ['movimientos', 'Movimientos']];
+            root.innerHTML = `
+                <div class="bg-white rounded-2xl shadow-sm p-4 flex flex-wrap items-center gap-3">
+                    <span class="px-3 py-1 rounded-full text-sm font-bold ${extConnected ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}">
+                        ${extConnected ? '● Extensión conectada' : '○ Extensión desconectada'}</span>
+                    <button onclick="peyaUI.setAuto(${!s.auto})" class="px-3 py-1 rounded-full text-sm font-bold ${s.auto ? 'bg-purple-600 text-white' : 'bg-gray-200 text-gray-700'}">
+                        Automático: ${s.auto ? 'PRENDIDO' : 'APAGADO'}</button>
+                    <button onclick="peyaUI.setMode('${s.mode === 'real' ? 'simulacion' : 'real'}')" class="px-3 py-1 rounded-full text-sm font-bold ${s.mode === 'real' ? 'bg-red-600 text-white' : 'bg-yellow-100 text-yellow-800'}">
+                        ${s.mode === 'real' ? 'MODO REAL' : 'Modo simulación'}</button>
+                    ${isMasterDevice() ? '' : '<span class="text-xs text-orange-600">Este dispositivo no es el principal: puede mirar y pausar a mano, pero los pedidos y las pausas automáticas los maneja la principal.</span>'}
+                    <span class="ml-auto text-xs text-gray-400">${peyaQueue().length} cambio(s) en cola</span>
+                </div>
+                <div class="flex gap-2 flex-wrap">
+                    ${tabs.map(([k, t]) => `<button onclick="peyaUI.tab('${k}')" class="px-4 py-2 rounded-full text-sm font-semibold ${tab === k ? 'bg-[#fa0050] text-white' : 'bg-white text-gray-700 shadow-sm'}">${t}</button>`).join('')}
+                </div>
+                <div id="peya-body"></div>`;
+            const body = document.getElementById('peya-body');
+            if (tab === 'catalogo') body.innerHTML = renderCatalog();
+            else if (tab === 'pedido') body.innerHTML = renderOrder();
+            else if (tab === 'metricas') body.innerHTML = '<div class="bg-white rounded-2xl p-6 text-gray-500">Las métricas llegan en la etapa 2.</div>';
+            else body.innerHTML = renderMovementsBasic();
+            if (editing) renderEditor();
+        }
+
+        function renderCatalog() {
+            const list = Object.values(cfg.listings);
+            const byCat = {};
+            list.forEach(l => { (byCat[l.category] = byCat[l.category] || []).push(l); });
+            const cats = Object.keys(byCat).sort((a, b) => a.localeCompare(b, 'es'));
+            const rows = cats.map(cat => `
+                <div class="bg-white rounded-2xl shadow-sm overflow-hidden">
+                    <div class="px-4 py-2 bg-gray-50 font-bold text-gray-700">${esc(cat)}</div>
+                    ${byCat[cat].sort((a, b) => a.name.localeCompare(b.name, 'es')).map(l => {
+                        const ev = peyaEvaluate(l, stockOf, cfg.reserves);
+                        const st = peyaStatus(l, ev);
+                        const on = l.pending ? l.pending.action === 'activate' : l.confirmed === 'active';
+                        const recipe = (l.recipe || []).map(r => {
+                            const need = (parseFloat(r.qty) || 0) + (parseFloat(cfg.reserves[r.productId]) || 0);
+                            const have = stockOf(r.productId);
+                            return `<span class="${have >= need ? 'text-gray-600' : 'text-red-600 font-semibold'}">${esc(productName(r.productId))}: usa ${fmtQty(r.qty)} · hay ${fmtQty(have)} (mín. ${fmtQty(need)})</span>`;
+                        }).join('<br>');
+                        return `<div class="px-4 py-3 border-t flex items-center gap-3 flex-wrap">
+                            <div class="flex-1 min-w-[220px]">
+                                <div class="font-semibold text-gray-800">${esc(l.name)} <span class="text-gray-400 font-normal">$${formatMoney(l.price || 0)}</span></div>
+                                <div class="text-xs mt-1">${recipe || '<span class="text-yellow-700">Sin receta: no se toca hasta que la enlaces</span>'}</div>
+                                ${l.error ? `<div class="text-xs text-red-600 mt-1">⚠️ ${esc(l.error)}</div>` : ''}
+                            </div>
+                            <span class="px-2 py-1 rounded-full text-xs font-bold ${BADGE[st.key]}">${st.label}${l.pending ? ' (' + (l.pending.action === 'pause' ? 'pausar' : 'activar') + ', ' + (l.pending.by === 'manual' ? 'a mano' : 'auto') + ')' : ''}</span>
+                            ${l.linked && !l.missing ? `<button onclick="peyaUI.toggle('${l.id}')" title="${on ? 'Pausar' : 'Activar'}"
+                                class="w-12 h-6 rounded-full relative transition ${on ? 'bg-green-500' : 'bg-gray-300'} ${l.pending ? 'opacity-50' : ''}">
+                                <span class="absolute top-0.5 ${on ? 'right-0.5' : 'left-0.5'} w-5 h-5 bg-white rounded-full shadow"></span></button>` : ''}
+                            ${l.pending ? `<button onclick="peyaUI.cancelPending('${l.id}')" class="text-xs text-gray-500 underline">cancelar cambio</button>` : ''}
+                            <button onclick="peyaUI.edit('${l.id}')" class="text-sm px-3 py-1 rounded-lg border ${l.linked ? 'border-gray-300 text-gray-600' : 'border-yellow-500 text-yellow-700 font-semibold'}">${l.linked ? 'Editar enlace' : 'Enlazar'}</button>
+                        </div>`;
+                    }).join('')}
+                </div>`).join('');
+            return `<div class="space-y-4">
+                <div class="bg-white rounded-2xl shadow-sm p-4 flex flex-wrap gap-2 items-center">
+                    <button onclick="peyaUI.fetchPortal()" class="px-4 py-2 rounded-xl bg-[#fa0050] text-white font-semibold ${extConnected ? '' : 'opacity-50'}">Traer productos de PedidosYa</button>
+                    <span class="text-xs text-gray-500">${extConnected ? 'La extensión recorre el portal solo leyendo.' : 'Necesita la extensión (etapa 3).'}</span>
+                    <details class="ml-auto text-sm"><summary class="cursor-pointer text-gray-500">Agregar a mano (provisorio)</summary>
+                        <div class="flex flex-wrap gap-2 mt-2">
+                            <input id="peya-new-cat" placeholder="Categoría exacta" class="border rounded-lg px-2 py-1">
+                            <input id="peya-new-name" placeholder="Nombre exacto" class="border rounded-lg px-2 py-1">
+                            <input id="peya-new-price" type="number" placeholder="Precio" class="border rounded-lg px-2 py-1 w-28">
+                            <button onclick="peyaUI.addManual()" class="px-3 py-1 rounded-lg bg-gray-800 text-white">Agregar</button>
+                        </div></details>
+                </div>
+                ${rows || '<div class="bg-white rounded-2xl p-8 text-center text-gray-400">Todavía no hay publicaciones. Traelas del portal con la extensión (o agregá a mano para probar).</div>'}
+            </div>`;
+        }
+
+        function renderEditor() {
+            let m = document.getElementById('peya-editor');
+            if (!m) {
+                m = document.createElement('div');
+                m.id = 'peya-editor';
+                m.className = 'fixed inset-0 bg-black/50 z-[90] flex items-center justify-center p-4';
+                document.body.appendChild(m);
+            }
+            const prods = activeProducts().slice().sort((a, b) => String(a.name).localeCompare(String(b.name), 'es'));
+            const opts = sel => '<option value="">Elegí un artículo...</option>' + prods.map(p => `<option value="${esc(p.id)}" ${p.id === sel ? 'selected' : ''}>${esc(p.name)} (stock ${fmtQty(getProductStock(p))})</option>`).join('');
+            m.innerHTML = `<div class="bg-white rounded-2xl p-5 w-full max-w-2xl max-h-[90vh] overflow-y-auto space-y-3">
+                <div class="flex justify-between items-start"><div>
+                    <div class="text-xs text-gray-500">${esc(editing.category)}</div>
+                    <div class="text-lg font-bold">${esc(editing.name)}</div></div>
+                    <button onclick="peyaUI.closeEditor()" class="text-gray-400 text-xl">✕</button></div>
+                <p class="text-sm text-gray-600">¿De qué artículos de Kiosco Pro descuenta y cuántas unidades de cada uno? La <b>reserva</b> es por artículo y vale para todas las publicaciones que lo usan.</p>
+                ${editing.recipe.map((r, i) => `<div class="flex gap-2 items-center flex-wrap border rounded-xl p-2">
+                    <select onchange="peyaUI.editLine(${i},'productId',this.value)" class="border rounded-lg px-2 py-1 flex-1 min-w-[200px]">${opts(r.productId)}</select>
+                    <label class="text-sm">Consume <input type="number" min="0" step="any" value="${esc(r.qty)}" onchange="peyaUI.editLine(${i},'qty',this.value)" class="border rounded-lg px-2 py-1 w-20"></label>
+                    ${r.productId ? `<label class="text-sm">Reserva <input data-reserve="${esc(r.productId)}" type="number" min="0" step="any" value="${esc(cfg.reserves[r.productId] || 0)}" class="border rounded-lg px-2 py-1 w-20"></label>` : ''}
+                    <button onclick="peyaUI.editLine(${i},'remove')" class="text-red-500 text-sm">Quitar</button>
+                </div>`).join('')}
+                <button onclick="peyaUI.editLine(-1,'add')" class="text-sm text-purple-700">+ Agregar artículo</button>
+                <label class="flex items-center gap-2 text-sm"><input type="checkbox" ${editing.auto !== false ? 'checked' : ''} onchange="peyaUI.editAuto(this.checked)"> Control automático (pausar/activar según stock)</label>
+                <div class="flex gap-2 justify-end"><button onclick="peyaUI.closeEditor()" class="px-4 py-2 rounded-xl bg-gray-200">Cancelar</button>
+                    <button onclick="peyaUI.saveEditor()" class="px-4 py-2 rounded-xl bg-purple-600 text-white font-semibold">Guardar enlace</button></div>
+            </div>`;
+        }
+        function editLine(i, field, value) {
+            // conservar reservas tipeadas antes de re-dibujar
+            document.querySelectorAll('#peya-editor [data-reserve]').forEach(inp => { const v = parseFloat(inp.value); if (!isNaN(v)) cfg.reserves[inp.dataset.reserve] = v; });
+            if (field === 'add') editing.recipe.push({ productId: '', qty: 1 });
+            else if (field === 'remove') editing.recipe.splice(i, 1);
+            else editing.recipe[i][field] = value;
+            renderEditor();
+        }
+
+        function renderOrder() {
+            const linked = Object.values(cfg.listings).filter(l => l.linked && !l.missing).sort((a, b) => (a.category + a.name).localeCompare(b.category + b.name, 'es'));
+            if (!orderLines.length) orderLines.push({ listingId: '', qty: 1, price: 0 });
+            const opt = sel => '<option value="">Elegí la publicación...</option>' + linked.map(l => `<option value="${esc(l.id)}" ${l.id === sel ? 'selected' : ''}>${esc(l.category)} › ${esc(l.name)}</option>`).join('');
+            const f = { lines: orderLines.filter(l => l.listingId).map(l => ({ listingId: l.listingId, qty: parseFloat(l.qty) || 0 })) };
+            const needs = peyaOrderNeeds(f.lines, cfg.listings);
+            const shorts = peyaShortfalls(needs, stockOf);
+            const preview = Object.entries(needs).map(([id, n]) => {
+                const have = stockOf(id);
+                const bad = n > have;
+                return `<div class="text-sm ${bad ? 'text-red-600 font-bold' : 'text-gray-700'}">${esc(productName(id))}: usa ${fmtQty(n)} · hay ${fmtQty(have)} → queda ${fmtQty(Math.max(0, have - n))}${bad ? ' · FALTAN ' + fmtQty(n - have) : ''}</div>`;
+            }).join('');
+            const total = orderLines.reduce((s, l) => s + (parseFloat(l.price) || 0) * (parseFloat(l.qty) || 0), 0);
+            const recent = peyaSales().slice().sort((a, b) => b.timestamp - a.timestamp).slice(0, 30);
+            return `<div class="grid lg:grid-cols-2 gap-4">
+                <div class="bg-white rounded-2xl shadow-sm p-4 space-y-3">
+                    <h3 class="font-bold text-gray-800">Cargar pedido de PedidosYa</h3>
+                    <input id="peya-order-number" placeholder="Número de pedido" class="border rounded-lg px-3 py-2 w-full text-lg">
+                    ${orderLines.map((l, i) => `<div class="flex gap-2 items-center flex-wrap">
+                        <select onchange="peyaUI.orderLine(${i},'listingId',this.value)" class="border rounded-lg px-2 py-1 flex-1 min-w-[200px]">${opt(l.listingId)}</select>
+                        <input type="number" min="1" step="1" value="${esc(l.qty)}" onchange="peyaUI.orderLine(${i},'qty',this.value)" class="border rounded-lg px-2 py-1 w-16" title="Cantidad">
+                        <input type="number" min="0" step="any" value="${esc(l.price)}" onchange="peyaUI.orderLine(${i},'price',this.value)" class="border rounded-lg px-2 py-1 w-24" title="Precio unitario">
+                        <button onclick="peyaUI.orderLine(${i},'remove')" class="text-red-500">✕</button></div>`).join('')}
+                    <button onclick="peyaUI.orderLine(-1,'add')" class="text-sm text-purple-700">+ Agregar publicación</button>
+                    <label class="block text-sm">Descuento / promo a mi cargo ($) <input id="peya-order-discount" type="number" min="0" step="any" value="0" class="border rounded-lg px-2 py-1 w-28"></label>
+                    <div class="font-bold">Total: $${formatMoney(total)}</div>
+                    ${preview ? `<div class="rounded-xl p-3 ${shorts.length ? 'bg-red-50 border-2 border-red-400' : 'bg-gray-50'}">${shorts.length ? '<div class="font-bold text-red-700 mb-1">🚨 No alcanza el stock</div>' : ''}${preview}</div>` : ''}
+                    <button onclick="peyaUI.submitOrder()" class="w-full py-3 rounded-xl bg-[#fa0050] text-white font-bold">Cargar pedido</button>
+                </div>
+                <div class="bg-white rounded-2xl shadow-sm p-4">
+                    <h3 class="font-bold text-gray-800 mb-2">Últimos pedidos</h3>
+                    ${recent.length ? recent.map(s => `<div class="border-t py-2 flex justify-between gap-2 text-sm">
+                        <div><b>#${esc(s.peya.orderNumber)}</b> · ${esc(s.date)} ${esc(s.time)}<br><span class="text-gray-500">${s.peya.listings.map(x => x.qty + ' × ' + esc(x.name)).join(', ')}</span></div>
+                        <div class="text-right">$${formatMoney(s.total)}<br><button onclick="peyaUI.voidOrder('${s.id}')" class="text-red-600 text-xs underline">Anular</button></div></div>`).join('') : '<p class="text-gray-400 text-sm">Todavía no hay pedidos.</p>'}
+                </div></div>`;
+        }
+        function orderLine(i, field, value) {
+            const num = document.getElementById('peya-order-number');
+            const keepNum = num ? num.value : '';
+            const disc = document.getElementById('peya-order-discount');
+            const keepDisc = disc ? disc.value : '0';
+            if (field === 'add') orderLines.push({ listingId: '', qty: 1, price: 0 });
+            else if (field === 'remove') orderLines.splice(i, 1);
+            else {
+                orderLines[i][field] = value;
+                if (field === 'listingId' && cfg.listings[value]) orderLines[i].price = cfg.listings[value].price || 0;
+            }
+            render();
+            document.getElementById('peya-order-number').value = keepNum;
+            document.getElementById('peya-order-discount').value = keepDisc;
+        }
+
+        function renderMovementsBasic() {
+            const evs = cfg.events.slice().reverse().slice(0, 200);
+            return `<div class="bg-white rounded-2xl shadow-sm p-4">
+                <h3 class="font-bold mb-2">Pausas y activaciones</h3>
+                ${evs.length ? evs.map(e => `<div class="border-t py-1 text-sm flex flex-wrap gap-2">
+                    <span class="text-gray-500 w-36">${new Date(e.at).toLocaleString('es-AR')}</span>
+                    <b>${e.type === 'pause' ? 'Pausar' : e.type === 'activate' ? 'Activar' : esc(e.type)}</b>
+                    <span>${esc(e.category)} › ${esc(e.name)}</span>
+                    <span class="text-gray-500">${e.by === 'manual' ? 'a mano' : 'automático'}</span>
+                    <span class="${e.result === 'ok' ? 'text-green-600' : e.result === 'error' ? 'text-red-600' : 'text-gray-500'}">${esc(e.result)}</span>
+                    ${e.detail ? `<span class="text-xs text-gray-400 w-full">${esc(e.detail)}</span>` : ''}</div>`).join('') : '<p class="text-gray-400 text-sm">Sin movimientos todavía.</p>'}
+                <p class="text-xs text-gray-400 mt-3">El detalle de descuentos de stock y los totales por artículo llegan en la etapa 2.</p></div>`;
+        }
+
+        window.peyaUI = {
+            tab(k) { tab = k; render(); },
+            setAuto, setMode, toggle: toggleListing, cancelPending,
+            edit: openEditor, closeEditor, saveEditor, editLine,
+            editAuto(v) { editing.auto = !!v; },
+            addManual, submitOrder, voidOrder, orderLine,
+            fetchPortal() {
+                if (!extConnected) { showNotification('La extensión no está conectada', 'warning'); return; }
+                window.dispatchEvent(new CustomEvent('peya-fetch-request'));
+            },
+            render
+        };
+        // Para las pruebas
+        window.peyaCore = { peyaListingId, peyaEvaluate, peyaPlan, peyaStatus, peyaOrderNeeds, peyaShortfalls, peyaCommissionPct, peyaAllocate };
+
+        window.addEventListener('load', () => { startListener(); });
+    })();
+    </script>
+
     <!-- Registro del Service Worker (PWA) -->
     <script>
         if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {

@@ -262,7 +262,37 @@
   }
 
   // ---------- ETAPA 4: cambiar UN producto (solo el interruptor y su ventana) ----------
-  function dialogs() { return deepAll('[role=dialog], [role=alertdialog], dialog[open]').filter(visible); }
+  // Ventanas y paneles laterales abiertos (en el portal, "Establecer como no disponible" es un panel que entra por la derecha)
+  function dialogs() {
+    const found = deepAll('[role=dialog], [role=alertdialog], dialog[open], .MuiDrawer-root, .MuiModal-root, [class*="drawer" i], [class*="sheet" i], [class*="modal" i]')
+      .filter(el => visible(el) && textLines(el, true).length > 0);
+    const panel = unavailablePanel();
+    if (panel && !found.some(d => d.contains(panel) || panel.contains(d))) found.unshift(panel);
+    return found.filter(el => !found.some(o => o !== el && o.contains(el)));
+  }
+  // El panel "Establecer como no disponible": el contenedor más chico que tiene ese título y el botón Confirmar
+  function unavailablePanel() {
+    const titles = deepAll('h1, h2, h3, h4, h5, h6, p, span, div').filter(el => visible(el) && clean(el.textContent) === 'Establecer como no disponible');
+    for (const t of titles) {
+      let n = t.parentElement;
+      while (n && n !== document.body) {
+        if (exactIn(n, 'Confirmar', 'button, [role=button]').length && exactIn(n, 'Cancelar', 'button, [role=button]').length) return n;
+        n = n.parentElement || (n.getRootNode && n.getRootNode().host) || null;
+      }
+    }
+    return null;
+  }
+  // El radio que corresponde a una opción: el del contenedor más cercano que tenga uno solo
+  function radioOf(el, stop) {
+    let n = el;
+    while (n && n !== stop) {
+      const rs = deepAll('input[type=radio], [role=radio]', n);
+      if (rs.length === 1) return rs[0];
+      if (rs.length > 1) return null;
+      n = n.parentElement;
+    }
+    return null;
+  }
   function exactIn(root, text, sel) {
     return deepAll(sel || 'label, button, [role=radio], [role=option], [role=menuitem], li, p, span, div', root)
       .filter(el => visible(el) && clean(textLines(el, true).join(' ')) === text);
@@ -293,7 +323,7 @@
       return { ok: true, clicked: true };
     }
     // Pausar: ventana "Establecer como no disponible"
-    const dlg = await waitFor(() => dialogs()[0], 6000);
+    const dlg = await waitFor(() => unavailablePanel() || deepAll('[role=dialog], [role=alertdialog], dialog[open]').filter(visible)[0], 8000);
     if (!dlg) return { ok: false, error: 'No apareció la ventana "Establecer como no disponible" (revisá el portal: el interruptor pudo haber cambiado)' };
     const txt = clean(textLines(dlg, true).join(' '));
     if (!/no disponible/i.test(txt) || !txt.includes(clean(name))) {
@@ -302,10 +332,11 @@
     }
     const opt = innermost(exactIn(dlg, 'Hasta que lo vuelva a activar'))[0];
     if (!opt) { await cancelDialog(dlg); return { ok: false, error: 'No encontré la opción "Hasta que lo vuelva a activar" (la ventana dice: "' + txt.slice(0, 200) + '"). Toqué Cancelar.' }; }
-    const optClick = opt.closest('label, [role=radio], button, li') || opt;
+    const radio = radioOf(opt, dlg);
+    const optClick = opt.closest('label, [role=radio], button, li') || (radio && (radio.closest('label') || radio)) || opt;
     optClick.click();
-    await sleep(600);
-    const radio = deepOne('input[type=radio]', optClick) || (optClick.matches('[role=radio]') ? optClick : null);
+    await sleep(700);
+    if (radio && !(radio.checked || radio.getAttribute('aria-checked') === 'true')) { radio.click(); await sleep(500); }
     if (radio && !(radio.checked || radio.getAttribute('aria-checked') === 'true')) {
       await cancelDialog(dlg);
       return { ok: false, error: 'No quedó elegida la opción "Hasta que lo vuelva a activar". Toqué Cancelar.' };

@@ -16,7 +16,8 @@
 
   // Palabras de botones que nunca se tocan, aunque parezcan una categoría
   const FORBIDDEN = /eliminar|borrar|editar|precio|crear promo|nueva promo|descuento|cerrar|abrir local|pausar local|pedido|guardar|confirmar|cancelar|agregar|crear|nuevo|nueva|duplicar|importar|exportar|salir|cerrar sesi/i;
-  const PRICE = /\$\s?\d[\d.]*(,\d+)?/;
+  // '$ 1.500' o '1500,00 ARS' (así lo muestra el portal)
+  const PRICE = /\$\s?\d[\d.]*(,\d+)?|\d[\d.]*(,\d+)?\s*ARS\b/i;
   const STATE_WORDS = /^(disponible|no disponible|agotado|sin stock|activo|inactivo|pausado|visible|oculto)$/i;
 
   // Un link que lleva a otra página del portal (Promociones, Pedidos, etc.) nunca es una categoría
@@ -78,7 +79,7 @@
     let price = null;
     const priceLine = lines.find(l => PRICE.test(l));
     if (priceLine) {
-      const m = priceLine.match(PRICE)[0].replace(/[$\s.]/g, '').replace(',', '.');
+      const m = priceLine.match(PRICE)[0].replace(/ARS|\$|\s/gi, '').replace(/\./g, '').replace(',', '.');
       price = parseFloat(m) || null;
     }
     // Nombre: el elemento con clase "name"/"title" si existe; si no, la primera línea que no es precio ni estado
@@ -162,16 +163,29 @@
   }
 
   // Abre una categoría (clic en su nombre: no es un interruptor). Devuelve los productos visibles que le pertenecen.
+  // Título de la categoría abierta en el portal (data-testid=item-list-header)
+  function openHeader() { return deepOne('[data-testid=item-list-header] h1, [data-testid=item-list-header] h2, [data-testid=item-list-header] h3, [data-testid=item-list-header] h4, [data-testid=item-list-header] h5, [data-testid=item-list-header] h6'); }
+
   async function openCategory(cat, layout) {
     const before = productsSignature();
-    if (!isSelected(cat.el)) {
+    const hdr0 = openHeader();
+    const alreadyOpen = hdr0 ? clean(hdr0.textContent) === cat.name : isSelected(cat.el);
+    if (!alreadyOpen) {
       const target = clickTarget(cat.el);
       target.scrollIntoView({ block: 'center' });
       target.click();
       await waitChange(before);
     }
     await sleep(400);
-    let items = productItems().filter(visible);
+    // Si el portal muestra el título de la categoría abierta, tiene que ser EXACTAMENTE esta
+    if (openHeader()) {
+      const t0 = Date.now();
+      while (clean(openHeader() && openHeader().textContent) !== cat.name && Date.now() - t0 < 8000) await sleep(300);
+      if (clean(openHeader() && openHeader().textContent) !== cat.name) return null;
+      await sleep(600);
+    }
+    const area = deepOne('[data-testid=product-page-content]');
+    let items = productItems(area || undefined).filter(visible);
     if (layout === 'acordeon') {
       // En el acordeón, solo los productos debajo de este encabezado
       const region = regionOf(cat.el);
@@ -217,6 +231,7 @@
       if (p2) return { ok: false, error: p2 };
       if (cat.count === 0) continue; // el portal dice "0 Productos": no hay nada que leer
       const prods = await openCategory(cat, layout);
+      if (!prods) { warnings.push('"' + cat.name + '" no se abrió'); partial = true; continue; }
       if (!prods.length) { warnings.push('"' + cat.name + '" sin productos o no se abrió'); partial = true; continue; }
       const names = new Set();
       for (const p of prods) {
@@ -238,7 +253,8 @@
     const matches = list.filter(el => catName(el) === clean(category));
     if (!matches.length) return { ok: false, error: 'No encontré la categoría exacta "' + category + '" en el portal' };
     if (matches.length > 1) return { ok: false, error: 'Hay más de una categoría "' + category + '"' };
-    const prods = await openCategory({ el: matches[0], name: category }, layout);
+    const prods = await openCategory({ el: matches[0], name: clean(category) }, layout);
+    if (!prods) return { ok: false, error: 'No se abrió la categoría "' + category + '" en el portal' };
     const found = prods.filter(p => p.name === clean(name));
     if (!found.length) return { ok: false, error: 'No encontré "' + name + '" dentro de "' + category + '"' };
     if (found.length > 1) return { ok: false, error: '"' + name + '" aparece más de una vez en "' + category + '"' };

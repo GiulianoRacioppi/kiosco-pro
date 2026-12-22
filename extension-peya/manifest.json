@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Kiosco Pro – PedidosYa",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Pausa y activa publicaciones del portal de PedidosYa según el stock de Kiosco Pro. Etapa 3: solo lectura y simulación.",
   "permissions": [
     "storage",

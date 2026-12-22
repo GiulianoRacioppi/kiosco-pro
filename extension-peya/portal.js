@@ -30,27 +30,51 @@
 
   function visible(el) {
     if (!el || !el.isConnected) return false;
-    const r = el.getBoundingClientRect();
-    if (r.width === 0 && r.height === 0) return false;
     const cs = getComputedStyle(el);
-    return cs.visibility !== 'hidden' && cs.display !== 'none';
+    if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+    if (cs.display === 'contents') return true;
+    const r = el.getBoundingClientRect();
+    return !(r.width === 0 && r.height === 0);
+  }
+
+  // querySelectorAll que también entra en los componentes encapsulados (shadow DOM)
+  function deepAll(sel, root) {
+    root = root || document;
+    const out = Array.from(root.querySelectorAll(sel));
+    const hosts = Array.from(root.querySelectorAll('*')).filter(e => e.shadowRoot);
+    if (root.shadowRoot) hosts.unshift(root);
+    for (const h of hosts) out.push(...deepAll(sel, h.shadowRoot));
+    return out;
+  }
+  function deepOne(sel, root) { return deepAll(sel, root)[0] || null; }
+
+  // Textos visibles de un elemento, uno por renglón (sin botones ni íconos)
+  // conButtons: para nombres de categoría (en algunos diseños el nombre está dentro de un botón)
+  function textLines(el, conButtons) {
+    const lines = [];
+    const walk = n => {
+      if (n.nodeType === 3) { const t = clean(n.textContent); if (t) lines.push(t); return; }
+      if (n.nodeType !== 1 && n.nodeType !== 11) return;
+      if (n.nodeType === 1 && n.matches(conButtons ? 'input, svg, img, [role=switch], [aria-hidden=true], style, script' : 'input, button, svg, img, [role=switch], [aria-hidden=true], style, script')) return;
+      (n.shadowRoot ? [n.shadowRoot] : []).concat(Array.from(n.childNodes)).forEach(walk);
+    };
+    walk(el);
+    return lines;
   }
 
   // ---------- Productos ----------
   function productItems(root) {
-    return Array.from((root || document).querySelectorAll('li')).filter(li => {
-      const boxes = li.querySelectorAll('input[type=checkbox]');
+    return deepAll('li', root).filter(li => {
+      const boxes = deepAll('input[type=checkbox]', li);
       if (boxes.length !== 1) return false;
       // li "hoja": que no contenga otros li con interruptor (evita listas anidadas)
-      return !Array.from(li.querySelectorAll('li')).some(x => x.querySelector('input[type=checkbox]'));
+      return !deepAll('li', li).some(x => deepOne('input[type=checkbox]', x));
     });
   }
 
   function productInfo(li) {
-    const box = li.querySelector('input[type=checkbox]');
-    const c = li.cloneNode(true);
-    c.querySelectorAll('input, svg, img, button, [role=switch], [aria-hidden=true]').forEach(n => n.remove());
-    const lines = (c.innerText || c.textContent || '').split(/\n+/).map(clean).filter(Boolean);
+    const box = deepOne('input[type=checkbox]', li);
+    const lines = textLines(li);
     let price = null;
     const priceLine = lines.find(l => PRICE.test(l));
     if (priceLine) {
@@ -67,7 +91,25 @@
 
   // ---------- Categorías (dos diseños) ----------
   // Ancha: lista lateral de categorías; angosta: acordeón con encabezados desplegables.
+  // Tarjeta de categoría del portal: dos renglones, "Panaderia" y "12 Productos"
+  const COUNT = /^(\d+)\s+productos?$/i;
+  function catName(el) { return catLabel(textLines(el, true).join(' ')); }
+  function catCount(el) { const L = textLines(el, true); const m = L.length && L[L.length - 1].match(COUNT); return m ? parseInt(m[1]) : null; }
+  function cardCategories() {
+    const cards = deepAll('button, a, [role=button], [role=tab], li, div').filter(el => {
+      if (!visible(el)) return false;
+      const L = textLines(el, true);
+      return L.length === 2 && COUNT.test(L[1]) && L[0].length < 60 && !FORBIDDEN.test(L[0]) && !leavesPage(el);
+    });
+    return cards.filter(el => !cards.some(o => o !== el && o.contains(el)));
+  }
+
   function categoryCandidates() {
+    const cards = cardCategories();
+    if (cards.length) {
+      const seen = new Set();
+      return { layout: 'tarjetas', list: cards.filter(el => { const k = catName(el); if (seen.has(k)) return false; seen.add(k); return true; }) };
+    }
     const prodLis = new Set(productItems());
     const insideProduct = el => Array.from(prodLis).some(li => li.contains(el));
     const ok = el => visible(el) && !insideProduct(el) && !el.querySelector('input') && !leavesPage(el) && !el.closest('header, nav') &&
@@ -85,7 +127,7 @@
     // Quedarse con el elemento más externo de cada nombre y sin repetidos
     const seen = new Set();
     list = list.filter(el => !list.some(o => o !== el && o.contains(el)))
-      .filter(el => { const k = catLabel(el.innerText); if (seen.has(k)) return false; seen.add(k); return true; });
+      .filter(el => { const k = catName(el); if (seen.has(k)) return false; seen.add(k); return true; });
     return { layout, list };
   }
 
@@ -163,7 +205,7 @@
     if (prob) return { ok: false, error: prob };
     const { layout, list } = categoryCandidates();
     if (!list.length) return { ok: false, error: 'No encontré la lista de categorías. Usá "Diagnóstico" y mandáselo a Claude.' };
-    const cats = list.map(el => ({ el, name: catLabel(el.innerText) }));
+    const cats = list.map(el => ({ el, name: catName(el), count: catCount(el) })).filter(c => c.name);
     const items = [];
     const warnings = [];
     let partial = false;
@@ -173,6 +215,7 @@
       progress('Leyendo "' + cat.name + '" (' + (++n) + ' de ' + cats.length + ')…');
       const p2 = sessionProblem();
       if (p2) return { ok: false, error: p2 };
+      if (cat.count === 0) continue; // el portal dice "0 Productos": no hay nada que leer
       const prods = await openCategory(cat, layout);
       if (!prods.length) { warnings.push('"' + cat.name + '" sin productos o no se abrió'); partial = true; continue; }
       const names = new Set();
@@ -182,6 +225,7 @@
         names.add(p.name);
         items.push({ category: cat.name, name: p.name, price: p.price, active: p.active });
       }
+      if (cat.count != null && names.size !== cat.count) warnings.push('"' + cat.name + '": el portal dice ' + cat.count + ' productos y leí ' + names.size);
     }
     return { ok: true, items, warnings, partial, layout };
   }
@@ -191,7 +235,7 @@
     const prob = sessionProblem();
     if (prob) return { ok: false, error: prob };
     const { layout, list } = categoryCandidates();
-    const matches = list.filter(el => catLabel(el.innerText) === clean(category));
+    const matches = list.filter(el => catName(el) === clean(category));
     if (!matches.length) return { ok: false, error: 'No encontré la categoría exacta "' + category + '" en el portal' };
     if (matches.length > 1) return { ok: false, error: 'Hay más de una categoría "' + category + '"' };
     const prods = await openCategory({ el: matches[0], name: category }, layout);
@@ -207,14 +251,16 @@
     out.push('URL: ' + location.origin + location.pathname);
     out.push('Ventana: ' + window.innerWidth + 'x' + window.innerHeight);
     const { layout, list } = categoryCandidates();
-    out.push('Diseño detectado: ' + layout + ' · categorías: ' + list.map(el => catLabel(el.innerText)).join(' | '));
+    out.push('Diseño detectado: ' + layout + ' · categorías: ' + list.map(el => catName(el)).join(' | '));
     const prods = productItems();
     out.push('Productos con interruptor visibles: ' + prods.filter(visible).length + ' (total ' + prods.length + ')');
     prods.slice(0, 8).forEach(li => { const p = productInfo(li); out.push('  · ' + JSON.stringify({ name: p.name, price: p.price, active: p.active })); });
+    out.push('Marco: ' + (window.top === window ? 'principal' : 'incrustado') + ' · elementos: ' + document.querySelectorAll('*').length +
+      ' · iframes: ' + document.querySelectorAll('iframe').length + ' · componentes encapsulados: ' + deepAll('*').filter(e => e.shadowRoot).length);
     out.push('--- Estructura (resumida) ---');
     let count = 0;
     (function walk(el, depth) {
-      if (count > 900 || depth > 22) return;
+      if (count > 1500 || depth > 40) return;
       if (!(el instanceof Element) || /^(SCRIPT|STYLE|SVG|PATH|NOSCRIPT|META|LINK)$/i.test(el.tagName)) return;
       if (!visible(el) && el !== document.body) return;
       count++;
@@ -225,6 +271,8 @@
       if (el.matches('input[type=checkbox]')) attrs.push(el.checked ? 'CHECKED' : 'unchecked');
       const own = Array.from(el.childNodes).filter(n => n.nodeType === 3).map(n => clean(n.textContent)).join(' ').slice(0, 40);
       out.push('  '.repeat(Math.min(depth, 12)) + el.tagName.toLowerCase() + (attrs.length ? ' ' + attrs.join(' ') : '') + (own ? ' "' + own + '"' : ''));
+      if (el.tagName === 'IFRAME') out.push('  '.repeat(Math.min(depth + 1, 12)) + '[iframe ' + (function () { try { const u = new URL(el.src, location.href); return u.origin + u.pathname; } catch (_) { return el.src; } })() + ']');
+      if (el.shadowRoot) { out.push('  '.repeat(Math.min(depth + 1, 12)) + '#shadow'); Array.from(el.shadowRoot.children).forEach(c => walk(c, depth + 2)); }
       Array.from(el.children).forEach(c => walk(c, depth + 1));
     })(document.body, 0);
     // Por las dudas: sacar teléfonos y mails si apareciera alguno

@@ -86,7 +86,14 @@
     const named = li.querySelector('[class*="name" i], [class*="title" i], [data-testid*="name" i]');
     if (named && !named.querySelector('input')) name = clean(named.innerText || named.textContent);
     if (!name || PRICE.test(name)) name = lines.find(l => !PRICE.test(l) && !STATE_WORDS.test(l)) || '';
-    return { li, box, name, price, active: !!box.checked };
+    // Foto: una imagen real (no el ícono de cámara de "sin foto"). Solo se mira la página, no se descarga nada.
+    const imgs = deepAll('img', li).filter(im => visible(im) && (im.currentSrc || im.src) && !/placeholder|camera|camara|no-?image|default/i.test(im.currentSrc || im.src));
+    const photo = imgs.length > 0;
+    const src = photo ? (imgs[0].currentSrc || imgs[0].src) : '';
+    const photoUrl = /^https:\/\//.test(src) && src.length < 500 ? src : null;
+    // Descripción: la primera línea que no es nombre, precio, estado ni botón
+    const description = lines.find(l => l !== name && !PRICE.test(l) && !STATE_WORDS.test(l) && !/^(ver opciones|sin opcionales|precio original|\d+% off)$/i.test(l)) || '';
+    return { li, box, name, price, active: !!box.checked, photo, photoUrl, description: description.slice(0, 200) };
   }
 
   // ---------- Categorías (dos diseños) ----------
@@ -237,7 +244,7 @@
         if (!p.name) { warnings.push('Un producto sin nombre en "' + cat.name + '"'); partial = true; continue; }
         if (names.has(p.name)) { warnings.push('"' + p.name + '" aparece dos veces en "' + cat.name + '"'); continue; }
         names.add(p.name);
-        items.push({ category: cat.name, name: p.name, price: p.price, active: p.active });
+        items.push({ category: cat.name, name: p.name, price: p.price, active: p.active, photo: p.photo, photoUrl: p.photoUrl, description: p.description });
       }
       if (cat.count != null && names.size !== cat.count) warnings.push('"' + cat.name + '": el portal dice ' + cat.count + ' productos y leí ' + names.size);
     }

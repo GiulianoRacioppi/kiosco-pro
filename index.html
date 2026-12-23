@@ -40750,9 +40750,21 @@ RESULTADOS:
                             }
                             if (l.priceError) priceHtml += `<div class="text-xs text-red-600 mt-1">⚠️ Precio: ${esc(l.priceError)}</div>`;
                         }
+                        // Sin enlazar: igual se muestra cuánto queda después de la comisión (sin costo, no hay ganancia)
+                        if (!l.linked && l.price > 0) {
+                            const n0 = peyaNet(l.price, comm, iva, null, null);
+                            priceHtml = `<div class="text-xs mt-1 text-gray-600">PedidosYa <b>$${formatMoney(l.price)}</b> · comisión −$${formatMoney(n0.commission)} · te queda $${formatMoney(n0.net)} <span class="text-gray-400">(enlazala para ver la ganancia)</span></div>`;
+                        }
+                        const photoHtml = l.photo === false
+                            ? `<div class="w-14 h-14 rounded-lg bg-red-50 border border-red-200 flex flex-col items-center justify-center text-[10px] text-red-600 font-semibold leading-tight text-center shrink-0">📷<br>sin foto</div>`
+                            : l.photoUrl ? `<img src="${esc(l.photoUrl)}" alt="" loading="lazy" referrerpolicy="no-referrer" class="w-14 h-14 rounded-lg object-cover shrink-0 bg-gray-100">`
+                            : `<div class="w-14 h-14 rounded-lg bg-gray-100 flex items-center justify-center text-gray-400 text-xs shrink-0" title="Tocá 'Traer productos' para leer la foto">?</div>`;
                         return `<div class="px-4 py-3 border-t flex items-center gap-3 flex-wrap">
+                            ${photoHtml}
                             <div class="flex-1 min-w-[220px]">
                                 <div class="font-semibold text-gray-800">${esc(l.name)}${canMake !== null ? ` <span class="ml-1 text-xs font-normal px-2 py-0.5 rounded-full ${canMake > 0 ? 'bg-green-50 text-green-700' : 'bg-red-50 text-red-600'}">se pueden hacer ${fmtQty(canMake)}</span>` : ` <span class="text-gray-400 font-normal">$${formatMoney(l.price || 0)}</span>`}</div>
+                                ${l.description ? `<div class="text-xs text-gray-500">${esc(l.description)}</div>` : ''}
+                                ${l.photo === false ? `<div class="text-xs text-red-600 font-semibold">📷 Sin foto en PedidosYa: el portal no deja cambiarle el precio (y se vende menos). Subile una foto en el portal.</div>` : ''}
                                 <div class="text-xs mt-1">${recipe || '<span class="text-yellow-700">Sin receta: no se toca hasta que la enlaces</span>'}</div>
                                 ${priceHtml}
                                 ${l.error ? `<div class="text-xs text-red-600 mt-1">⚠️ ${esc(l.error)}</div>` : ''}
@@ -40784,8 +40796,43 @@ RESULTADOS:
                     </div>
                     <p class="text-xs text-gray-500">Sugerido = precio del local ÷ (1 − comisión × (1 + IVA)), + extra, redondeado para arriba: así te queda lo mismo que vendiendo en el mostrador.${future.length ? ' Programado: ' + future.map(c => c.pct + '% desde el ' + c.from.split('-').reverse().join('/')).join(', ') + '.' : ''}</p>
                 </div>`;
+            // Cuadro de precios y márgenes: cómo está cada publicación en PedidosYa y cuánto te deja
+            const nextC = future[0] || null;
+            const marginRows = cats.map(cat => byCat[cat].map(l => {
+                const promo = l.linked ? activePromo(l) : null;
+                const cost = l.linked ? listingCost(l) : null;
+                const n = l.price > 0 ? peyaNet(l.price, comm, iva, promo, cost) : null;
+                const nf = nextC && l.price > 0 ? peyaNet(l.price, nextC.pct, iva, promo, cost) : null;
+                const t = l.linked ? targetPrice(l) : null;
+                const money = v => '$' + formatMoney(v);
+                const prof = (x) => !x ? '—' : !l.linked ? '<span class="text-gray-400">enlazar</span>'
+                    : `<span class="${x.profit < 0 ? 'text-red-600 font-bold' : 'text-green-700'}">${money(x.profit)}${x.marginPct != null ? ' (' + x.marginPct + '%)' : ''}</span>`;
+                return `<tr class="border-t ${l.missing ? 'opacity-50' : ''}">
+                    <td class="py-1 pr-2 text-gray-500">${esc(cat)}</td>
+                    <td class="py-1 pr-2 font-medium">${esc(l.name)}</td>
+                    <td class="py-1 pr-2 text-center">${l.photo === false ? '<span class="text-red-600 font-bold">✖</span>' : l.photo === true ? '✔' : '?'}</td>
+                    <td class="py-1 pr-2 text-right">${l.linked ? money(localPrice(l)) : '—'}</td>
+                    <td class="py-1 pr-2 text-right font-semibold">${l.price > 0 ? money(l.price) : '—'}</td>
+                    <td class="py-1 pr-2 text-right ${t && l.price > 0 && Math.abs(t - l.price) >= 0.5 ? 'text-orange-700 font-semibold' : 'text-gray-500'}">${t ? money(t) : '—'}</td>
+                    <td class="py-1 pr-2 text-right text-gray-500">${n ? '−' + money(n.commission) : '—'}</td>
+                    <td class="py-1 pr-2 text-right">${n ? money(n.net) : '—'}</td>
+                    <td class="py-1 pr-2 text-right text-gray-500">${l.linked ? money(cost || 0) : '—'}</td>
+                    <td class="py-1 pr-2 text-right">${prof(n)}</td>
+                    ${nextC ? `<td class="py-1 text-right">${prof(nf)}</td>` : ''}
+                </tr>`;
+            }).join('')).join('');
+            const noPhoto = list.filter(l => l.photo === false && !l.missing).length;
+            const marginBox = list.length ? `<details class="bg-white rounded-2xl shadow-sm p-4" open>
+                    <summary class="cursor-pointer font-bold text-gray-800">📊 Precios y márgenes en PedidosYa <span class="text-xs font-normal text-gray-500">· comisión ${comm}% + IVA ${iva}% (estimado)</span>${noPhoto ? ` <span class="text-xs font-semibold text-red-600">· ${noPhoto} sin foto</span>` : ''}</summary>
+                    <div class="overflow-x-auto mt-2"><table class="w-full text-xs">
+                        <tr class="text-gray-500 text-left"><th class="pr-2">Categoría</th><th class="pr-2">Publicación</th><th class="pr-2">Foto</th><th class="pr-2 text-right">Local</th><th class="pr-2 text-right">PedidosYa</th><th class="pr-2 text-right">Sugerido</th><th class="pr-2 text-right">Comisión</th><th class="pr-2 text-right">Te queda</th><th class="pr-2 text-right">Costo</th><th class="pr-2 text-right">Ganancia</th>${nextC ? `<th class="text-right">Con ${nextC.pct}% (desde ${nextC.from.split('-').reverse().join('/')})</th>` : ''}</tr>
+                        ${marginRows}
+                    </table></div>
+                    <p class="text-xs text-gray-500 mt-2">Precios y fotos según la última vez que tocaste "Traer productos". Ganancia = precio − promo a tu cargo − comisión con IVA − costo de la receta. En naranja: el sugerido no coincide con el de PedidosYa.</p>
+                </details>` : '';
             return `<div class="space-y-4">
                 ${priceBox}
+                ${marginBox}
                 <div class="bg-white rounded-2xl shadow-sm p-4 flex flex-wrap gap-2 items-center">
                     <button onclick="peyaUI.fetchPortal()" class="px-4 py-2 rounded-xl bg-[#fa0050] text-white font-semibold ${extOn() ? '' : 'opacity-50'}">Traer productos de PedidosYa</button>
                     <span class="text-xs text-gray-500">${extOn() ? 'La extensión recorre el portal solo leyendo.' : 'Abrí la página puente en Chrome (la extensión abre el portal sola).'}</span>

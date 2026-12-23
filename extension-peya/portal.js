@@ -439,9 +439,17 @@
     const btn = saves[0];
     if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return fail('El botón Guardar está deshabilitado.');
     btn.click();                                  // ÚNICO clic de guardado
-    await sleep(2500);
-    const still = dialogs().filter(d => d === root);
-    if (still.length && saveButtons(root).length) return { ok: false, error: 'Toqué Guardar pero la ventana sigue abierta: revisá el portal.' };
+    // Esperar a que la edición se cierre sola (el portal terminó de guardar). No volver atrás antes.
+    const closed = await waitFor(() => (!btn.isConnected || !visible(btn)) ? true : null, 12000);
+    if (!closed) {
+      const txt = clean(textLines(root, true).join(' '));
+      const photo = /foto|imagen/i.test(txt);
+      await closeEditor(root, url0);
+      return { ok: false, error: photo
+        ? 'PedidosYa no deja guardar el precio de "' + name + '" (seguramente porque no tiene FOTO: sin foto el portal no publica el precio). Subile una foto a mano en el portal y volvé a probar. No quedó guardado.'
+        : 'Toqué Confirmar pero la edición de "' + name + '" no se cerró (¿pide algún dato obligatorio?). Revisalo en el portal. No quedó guardado.' };
+    }
+    await sleep(1500);
     if (location.href !== url0) { history.back(); await sleep(1500); }
     return { ok: true, clicked: true };
   }

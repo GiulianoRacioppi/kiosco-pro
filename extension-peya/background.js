@@ -220,7 +220,7 @@ async function applyPrice(tab, m) {
   let v = await ask(tab.id, { type: 'locate', category: m.category, name: m.name }, 60000);
   if (!v.ok) { await new Promise(r2 => setTimeout(r2, 4000)); v = await ask(tab.id, { type: 'locate', category: m.category, name: m.name }, 60000); }
   if (!v.ok) return { ok: false, detail: 'Escribí el precio pero no pude verificarlo: ' + v.error };
-  if (v.price == null || Math.abs(v.price - want) >= 0.5) return { ok: false, detail: 'Después de guardar, el portal muestra $' + v.price + ' para "' + m.name + '" (esperaba $' + want + '). No reintento.', price: v.price };
+  if (v.price == null || Math.abs(v.price - want) >= 0.5) return { ok: false, detail: 'Después de guardar, el portal muestra $' + v.price + ' para "' + m.name + '" (esperaba $' + want + '). No reintento. Si la publicación no tiene foto, PedidosYa no guarda el precio hasta que le pongas una.', price: v.price };
   return { ok: true, detail: 'Precio cambiado a $' + want + ' y verificado en el portal', price: want };
 }
 

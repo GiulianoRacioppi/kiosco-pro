@@ -40089,7 +40089,22 @@ RESULTADOS:
                 showNotification('⚠️ PedidosYa: no se pudo guardar en la nube (' + (e.code || e.message) + ')', 'warning', 6000);
             }
         }
-        function saveListing(l) { cfg.listings[l.id] = l; return cloudUpdate({ ['listings.' + l.id]: JSON.parse(JSON.stringify(l)) }); }
+        // Guarda SOLO los campos que cambiaron respecto de lo último que llegó de la nube. Así, si la
+        // página puente anota a la vez otra cosa de la misma publicación (ej. pausa y precio juntos),
+        // ninguno pisa al otro con datos viejos.
+        let remoteListings = {};
+        function saveListing(l) {
+            cfg.listings[l.id] = l;
+            const cur = JSON.parse(JSON.stringify(l));
+            const prev = remoteListings[l.id];
+            remoteListings[l.id] = cur;
+            if (!prev) return cloudUpdate({ ['listings.' + l.id]: cur });
+            const fields = {};
+            new Set(Object.keys(cur).concat(Object.keys(prev))).forEach(k => {
+                if (JSON.stringify(cur[k]) !== JSON.stringify(prev[k])) fields['listings.' + l.id + '.' + k] = cur[k] === undefined ? null : cur[k];
+            });
+            return Object.keys(fields).length ? cloudUpdate(fields) : Promise.resolve();
+        }
         function saveReserves() { return cloudUpdate({ reserves: cfg.reserves }); }
         function saveSettings() { return cloudUpdate({ settings: cfg.settings }); }
         async function addEvent(ev) {
@@ -40117,6 +40132,7 @@ RESULTADOS:
                     }
                     if (snap.metadata.hasPendingWrites) return;
                     cfg = normalize(snap.data());
+                    remoteListings = JSON.parse(JSON.stringify(cfg.listings));
                     saveLocal();
                     scheduleEvaluate();
                     if (currentSection === 'peya') render();
@@ -40982,7 +40998,8 @@ RESULTADOS:
                     <div class="flex gap-3 flex-wrap items-center text-sm">
                         <label class="flex items-center gap-1"><input type="radio" name="peya-pf" ${e.priceFollow !== false ? 'checked' : ''} onchange="peyaUI.editSet('top',0,0,'priceFollow',true)"> Seguir el sugerido (cambia solo si cambia el precio del local o la comisión)</label>
                         <label class="flex items-center gap-1"><input type="radio" name="peya-pf" ${e.priceFollow === false ? 'checked' : ''} onchange="peyaUI.editSet('top',0,0,'priceFollow',false)"> Precio fijo $
-                            <input type="number" min="0" step="any" value="${esc(e.targetPrice || '')}" ${e.priceFollow === false ? '' : 'disabled'} onchange="peyaUI.editSet('top',0,0,'targetPrice',this.value)" class="border rounded-lg px-2 py-1 w-28"></label>
+                            <input type="number" min="0" step="any" value="${esc(e.targetPrice || '')}" placeholder="${e.price > 0 ? esc(e.price) : ''}" ${e.priceFollow === false ? '' : 'disabled'} onchange="peyaUI.editSet('top',0,0,'targetPrice',this.value)" class="border rounded-lg px-2 py-1 w-28"></label>
+                        ${e.price > 0 ? `<span class="text-gray-500">Antes (hoy en PedidosYa): <b>$${formatMoney(e.price)}</b></span>` : ''}
                     </div>
                     <table class="w-full text-sm border rounded-xl"><thead><tr class="text-xs text-gray-500 bg-gray-50"><th class="px-2 py-1">En el local</th><th class="px-2">En PedidosYa hoy</th><th class="px-2">${e.priceFollow === false ? 'Precio fijo' : 'Sugerido'}</th></tr></thead>
                         <tr class="align-top">${localNet}${col(portal)}${col(target, true)}</tr></table>

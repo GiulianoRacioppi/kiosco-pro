@@ -15,6 +15,18 @@ let busy = false;
 let lastAction = 0;
 const done = new Set();        // órdenes ya resueltas en esta sesión (listingId:pendingAt)
 
+// Candado: UNA sola cosa por vez en la pestaña del portal (pausar, activar, precio, leer, diagnóstico).
+// Si pedís pausar y cambiar el precio a la vez, se hacen uno detrás del otro, cada uno verificado.
+let lockChain = Promise.resolve();
+let lockDepth = 0;
+function exclusive(fn, label) {
+  if (lockDepth > 0 && label) status('Espero a que termine lo que está haciendo en el portal y sigo con: ' + label + '…');
+  lockDepth++;
+  const run = lockChain.then(() => fn());
+  lockChain = run.catch(() => {}).then(() => { lockDepth--; });
+  return run;
+}
+
 // Progreso que manda el portal mientras lee
 chrome.runtime.onMessage.addListener((m, sender) => {
   if (m && m.type === 'progress' && sender.tab) status(m.text);
@@ -38,22 +50,26 @@ async function onPuenteMessage(m) {
     priceMode = m.priceMode === 'real' ? 'real' : 'simulacion';
     process();
   } else if (m.type === 'testApply') {
-    await testApply(m);
+    await exclusive(() => testApply(m), (m.action === 'price' ? 'precio de ' : m.action === 'pause' ? 'pausar ' : 'activar ') + '"' + m.name + '"');
   } else if (m.type === 'fetch') {
-    await fetchCatalog();
+    await exclusive(() => fetchCatalog(), 'leer el portal');
   } else if (m.type === 'priceDiag') {
+    await exclusive(async () => {
     const tab = await portalTab();
     if (!tab) return status('✖ No pude abrir el portal de PedidosYa.');
     status('Abriendo la edición de "' + m.name + '" para mirarla (no guarda nada)…');
     const r = await ask(tab.id, { type: 'priceDiag', category: m.category, name: m.name, price: m.price }, 90000);
     if (r && r.text) send({ type: 'diag', price: true, text: r.text });
     else status('✖ ' + ((r && r.error) || 'El portal no respondió: recargá la pestaña del portal.'));
+    }, 'diagnóstico de precio');
   } else if (m.type === 'diag') {
+    await exclusive(async () => {
     const tab = await portalTab();
     if (!tab) return status('✖ No encontré una pestaña del portal de PedidosYa abierta.');
     const r = await ask(tab.id, { type: 'diag' });
     if (r && r.text) send({ type: 'diag', text: r.text });
     else status('✖ El portal no respondió: recargá la pestaña del portal.');
+    }, 'diagnóstico');
   }
 }
 
@@ -136,7 +152,7 @@ async function process() {
       const doneKey = item.action + item.listingId + ':' + item.pendingAt;
       if (isReal(item)) {
         // Modo real: mismo mecanismo que la prueba a mano (un producto, 10 s entre cambios, 20 por hora, verificación)
-        const r = await applyOne(item);
+        const r = await exclusive(() => applyOne(item), (item.action === 'price' ? 'precio de ' : item.action === 'pause' ? 'pausar ' : 'activar ') + '"' + item.name + '"');
         if (r.retryLater) { status(r.detail + ' · queda pendiente'); break; }
         done.add(doneKey); // no se reintenta: si falló, queda en Error
         send({ type: 'result', action: item.action, listingId: item.listingId, pendingAt: item.pendingAt, simulated: false, ok: r.ok, state: r.state || null, price: r.price || null, detail: r.detail });
@@ -148,7 +164,7 @@ async function process() {
       lastAction = Date.now();
       const tab = await portalTab();
       if (!tab) { status('Hay cambios en cola pero no pude abrir el portal (¿pide iniciar sesión?).'); break; }
-      const r = await ask(tab.id, { type: 'locate', category: item.category, name: item.name });
+      const r = await exclusive(() => ask(tab.id, { type: 'locate', category: item.category, name: item.name }));
       done.add(doneKey);
       let detail;
       if (item.action === 'price') {

@@ -221,6 +221,7 @@
 
   // ---------- Lectura completa ----------
   async function readAll() {
+    await dismissNags();
     const prob = sessionProblem();
     if (prob) return { ok: false, error: prob };
     const { layout, list } = categoryCandidates();
@@ -253,6 +254,7 @@
 
   // ---------- Buscar un producto exacto (para simular o, en la etapa 4, cambiar) ----------
   async function locate(category, name) {
+    await dismissNags();
     const prob = sessionProblem();
     if (prob) return { ok: false, error: prob };
     const { layout, list } = categoryCandidates();
@@ -305,12 +307,33 @@
   }
   function innermost(list) { return list.filter(el => !list.some(o => o !== el && el.contains(o))); }
   async function waitFor(fn, ms) { const t0 = Date.now(); while (Date.now() - t0 < ms) { const v = fn(); if (v) return v; await sleep(250); } return fn(); }
+  // Carteles de publicidad del portal (ej. "Carga el nuevo menú de tu local físico"): se cierran con
+  // "No ahora". Solo botones de rechazo con ese texto exacto, nunca dentro de un producto ni en una
+  // ventana con campos o interruptores. No toca nada más.
+  const NAG_BTN = /^(no ahora|ahora no|más tarde|mas tarde|en otro momento|omitir)$/i;
+  async function dismissNags() {
+    let n = 0;
+    for (let i = 0; i < 3; i++) {
+      const btn = innermost(deepAll('button, [role=button]').filter(b => visible(b) && NAG_BTN.test(clean(textLines(b, true).join(' ')))))
+        .find(b => {
+          if (b.closest('li') && deepOne('input[type=checkbox]', b.closest('li'))) return false;
+          const dlg = dialogs().find(d => d.contains(b));
+          return !dlg || !deepOne('input[type=checkbox], input[type=radio], input[type=text], input[type=number], textarea', dlg);
+        });
+      if (!btn) break;
+      btn.click(); n++;
+      await sleep(1200);
+    }
+    if (n) try { chrome.runtime.sendMessage({ type: 'progress', text: 'Cerré ' + n + ' cartel(es) de publicidad del portal ("No ahora").' }); } catch (_) {}
+    return n;
+  }
   async function cancelDialog(dlg) {
     const b = innermost(exactIn(dlg, 'Cancelar', 'button, [role=button]'))[0] || deepOne('button[aria-label*="errar" i], button[aria-label*="lose" i]', dlg);
     if (b) { b.click(); await sleep(800); }
   }
 
   async function apply(category, name, action) {
+    await dismissNags();
     if (dialogs().length) return { ok: false, error: 'Hay una ventana abierta en el portal: cerrala a mano antes.' };
     const r = await locate(category, name);
     if (!r.ok) return r;
@@ -418,6 +441,7 @@
   }
 
   async function setPrice(category, name, price) {
+    await dismissNags();
     if (dialogs().length) return { ok: false, error: 'Hay una ventana abierta en el portal: cerrala a mano antes.' };
     const r = await locate(category, name);
     if (!r.ok) return r;
@@ -463,6 +487,7 @@
 
   // Abre la edición, copia su estructura (sin guardar) y la cierra
   async function priceDiag(category, name) {
+    await dismissNags();
     if (dialogs().length) return { ok: false, error: 'Hay una ventana abierta en el portal: cerrala a mano antes.' };
     const r = await locate(category, name);
     if (!r.ok) return r;

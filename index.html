@@ -30883,6 +30883,16 @@ No alcanza para todo: "Con la plata de hoy" es lo que conviene comprar primero (
         }
 
         // Agrupa por proveedor; dentro, lo más urgente primero; los grupos, por su ítem más urgente.
+        // Orden del sugerido: primero lo rojo, después lo amarillo y al final lo verde (dentro de cada color, lo que se acaba antes).
+        function comprasColorLevel(r) {
+            if (r.stock <= 0 || r.urgent) return 0;
+            if (r.daysLeft <= 7 || r.lowShelf) return 1;
+            return 2;
+        }
+        function comprasUrgencyKey(r) {
+            const d = Number.isFinite(r.daysLeft) ? Math.min(r.daysLeft, 99999) : 99999;
+            return comprasColorLevel(r) * 100000 + d;
+        }
         function groupComprasBySupplier(rows, urgencyOf) {
             const groups = new Map();
             rows.forEach(r => {
@@ -30938,7 +30948,7 @@ No alcanza para todo: "Con la plata de hoy" es lo que conviene comprar primero (
                 return;
             }
             const inList = new Set(getComprasList().map(i => i.productId));
-            container.innerHTML = groupComprasBySupplier(shown, r => r.daysLeft).map(g => {
+            container.innerHTML = groupComprasBySupplier(shown, comprasUrgencyKey).map(g => {
                 const supInfo = comprasSupplierInfo(g.supplier, g.items[0].product);
                 return `
                 <div class="bg-white rounded-2xl shadow overflow-hidden">

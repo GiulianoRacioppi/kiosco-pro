@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Kiosco Pro – PedidosYa",
-  "version": "0.6.4",
-  "description": "Pausa, activa y cambia precios de publicaciones del portal de PedidosYa según Kiosco Pro (simulación o real).",
+  "version": "0.7.0",
+  "description": "Pausa, activa y cambia precios de publicaciones del portal de PedidosYa según Kiosco Pro, y (en preparación) lee los pedidos.",
   "permissions": [
     "storage",
     "scripting"
@@ -10,7 +10,8 @@
   "host_permissions": [
     "https://giulianoracioppi.github.io/kiosco-pro/*",
     "https://portal-app.pedidosya.com/*",
-    "http://localhost:8765/*"
+    "http://localhost:8765/*",
+    "https://web-ar.us.restaurant-partners.com/*"
   ],
   "background": {
     "service_worker": "background.js"
@@ -32,6 +33,15 @@
       ],
       "js": [
         "portal.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://web-ar.us.restaurant-partners.com/*"
+      ],
+      "js": [
+        "pedidos.js"
       ],
       "run_at": "document_idle"
     }

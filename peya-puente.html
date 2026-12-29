@@ -45,6 +45,7 @@
     <div style="display:flex;gap:8px;flex-wrap:wrap">
       <button class="primary" onclick="requestFetch()">Traer productos de PedidosYa</button>
       <button class="ghost" onclick="requestDiag()">Diagnóstico (copiar)</button>
+      <button class="ghost" onclick="requestOrdersDiag()">Diagnóstico de pedidos (copiar)</button>
     </div>
     <p id="action-msg" class="muted"></p>
     <div id="catalog-read"></div>
@@ -187,7 +188,7 @@ window.addEventListener('message', async ev => {
   else if (m.type === 'result') await onResult(m);
   else if (m.type === 'catalog') await onCatalog(m.items || [], m.warnings || [], !!m.partial);
   else if (m.type === 'alert') { showAlert(m.text); addEvent({ type: 'alerta', name: m.name || '', category: m.category || '', by: 'auto', result: 'error', detail: m.text }); }
-  else if (m.type === 'diag') { await copyText(m.text); $(m.price ? 'test-msg' : 'action-msg').textContent = '✔ Diagnóstico' + (m.price ? ' de precio' : '') + ' copiado (' + m.text.length + ' caracteres). Pegalo en el chat con Claude.'; }
+  else if (m.type === 'diag') { await copyText(m.text); $(m.price ? 'test-msg' : 'action-msg').textContent = '✔ Diagnóstico' + (m.price ? ' de precio' : m.orders ? ' de pedidos' : '') + ' copiado (' + m.text.length + ' caracteres). Pegalo en el chat con Claude.'; }
   else if (m.type === 'status') { $('action-msg').textContent = m.text; if (testing) $('test-msg').textContent = m.text; }
   else if (m.type === 'testResult') await onTestResult(m);
 });
@@ -349,6 +350,12 @@ window.requestPriceDiag = () => {
   if (!l) { $('test-msg').textContent = 'Elegí una publicación.'; return; }
   $('test-msg').textContent = 'Abriendo la edición de "' + l.name + '" para mirarla (no guarda nada)…';
   toExt({ type: 'priceDiag', category: l.category, name: l.name, price: l.price });
+};
+// Página de pedidos (web-ar.us.restaurant-partners.com/orders): por ahora solo diagnóstico, sin tocar nada
+window.requestOrdersDiag = () => {
+  if (Date.now() - extAlive > 60000) { $('action-msg').textContent = '✖ La extensión no está conectada.'; return; }
+  $('action-msg').textContent = 'Mirando la página de pedidos…';
+  toExt({ type: 'ordersDiag' });
 };
 window.requestDiag = () => {
   if (Date.now() - extAlive > 60000) { $('action-msg').textContent = '✖ La extensión no está conectada.'; return; }

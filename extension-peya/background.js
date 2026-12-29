@@ -62,6 +62,8 @@ async function onPuenteMessage(m) {
     if (r && r.text) send({ type: 'diag', price: true, text: r.text });
     else status('✖ ' + ((r && r.error) || 'El portal no respondió: recargá la pestaña del portal.'));
     }, 'diagnóstico de precio');
+  } else if (m.type === 'ordersDiag') {
+    await ordersDiag();
   } else if (m.type === 'diag') {
     await exclusive(async () => {
     const tab = await portalTab();
@@ -108,11 +110,11 @@ async function portalTab() {
 
 // Si la pestaña del portal se abrió antes de instalar o recargar la extensión, no tiene
 // el lector cargado: se le carga (es el mismo portal.js de siempre) y se reintenta una vez.
-async function ask(tabId, msg, timeoutMs = 90000) {
+async function ask(tabId, msg, timeoutMs = 90000, file = 'portal.js') {
   let r = await askOnce(tabId, msg, timeoutMs);
   if (!r.ok && r.noReceiver) {
     try {
-      await chrome.scripting.executeScript({ target: { tabId }, files: ['portal.js'] });
+      await chrome.scripting.executeScript({ target: { tabId }, files: [file] });
       r = await askOnce(tabId, msg, timeoutMs);
     } catch (e) { r = { ok: false, error: 'No pude engancharme al portal: recargá la pestaña del portal (F5). ' + (e && e.message || '') }; }
   }
@@ -276,4 +278,20 @@ async function applyOne(m) {
   } finally {
     applying = false;
   }
+}
+
+
+// ---------- Pedidos (web-ar.us.restaurant-partners.com) — por ahora SOLO diagnóstico ----------
+const ORDERS_URL = 'https://web-ar.us.restaurant-partners.com/*';
+async function ordersTab() {
+  const tabs = await chrome.tabs.query({ url: ORDERS_URL });
+  return tabs.find(t => /\/orders/.test(t.url || '')) || tabs[0] || null;
+}
+async function ordersDiag() {
+  const tab = await ordersTab();
+  if (!tab) return status('✖ No encontré la página de pedidos abierta. Abrí https://web-ar.us.restaurant-partners.com/orders en este Chrome (con la sesión iniciada) y volvé a tocar el botón.');
+  status('Mirando la página de pedidos (solo lectura)…');
+  const r = await ask(tab.id, { type: 'ordersDiag' }, 30000, 'pedidos.js');
+  if (r && r.text) send({ type: 'diag', orders: true, text: r.text });
+  else status('✖ ' + ((r && r.error) || 'La página de pedidos no respondió: recargala (F5).'));
 }

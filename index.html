@@ -21546,6 +21546,16 @@
                 if (p.paid) return;
                 byDate[p.date] = (byDate[p.date] || 0) + (parseFloat(p.amount) || 0);
             });
+            // Plata que va a entrar: cobros pendientes de PedidosYa (los atrasados cuentan para hoy)
+            const incomes = [];
+            try {
+                for (const inc of (typeof window.peyaPendingPayouts === 'function' ? window.peyaPendingPayouts() : [])) {
+                    const d = inc.date < todayStr ? todayStr : inc.date;
+                    if (d > lastStr) continue;
+                    byDate[d] = (byDate[d] || 0) - inc.amount;
+                    incomes.push(Object.assign({}, inc, { date: d }));
+                }
+            } catch (_) {}
 
             // Recorrer día por día buscando el momento más ajustado
             let level = balance;
@@ -21571,7 +21581,7 @@
                 profitSource,
                 tightestDate: minDate,
                 tightestLevel: Math.round(minLevel * 100) / 100,
-                payments, days, levelByDate, lastDate: lastStr
+                payments, incomes, days, levelByDate, lastDate: lastStr
             };
         }
 
@@ -23802,7 +23812,8 @@
                 }));
             
             // Combinar y ordenar por tiempo
-            const allMovements = [...todayCashSales, ...todayCashFiados, ...todayCashExpenses, ...todayCashInvestments, ...todayCashCapital, ...todayCashTransfers, ...todayCashReturns]
+            const todayCashPeya = typeof window.peyaCashMovements === 'function' ? window.peyaCashMovements(today) : [];
+            const allMovements = [...todayCashSales, ...todayCashFiados, ...todayCashExpenses, ...todayCashInvestments, ...todayCashCapital, ...todayCashTransfers, ...todayCashReturns, ...todayCashPeya]
                 .sort((a, b) => (a.time > b.time ? -1 : 1));
             
             const container = document.getElementById('cash-movements-list');
@@ -23921,7 +23932,8 @@
                 }));
             
             // Combinar y ordenar por tiempo
-            const allMovements = [...todayBankSales, ...todayBankFiados, ...todayBankExpenses, ...todayBankInvestments, ...todayBankCapital, ...todayBankTransfers, ...todayBankReturns]
+            const todayBankPeya = typeof window.peyaBankMovements === 'function' ? window.peyaBankMovements(today) : [];
+            const allMovements = [...todayBankSales, ...todayBankFiados, ...todayBankExpenses, ...todayBankInvestments, ...todayBankCapital, ...todayBankTransfers, ...todayBankReturns, ...todayBankPeya]
                 .sort((a, b) => (a.time > b.time ? -1 : 1));
             
             const container = document.getElementById('bank-movements-list');
@@ -40114,6 +40126,7 @@ RESULTADOS:
                 bridge: c.bridge && typeof c.bridge === 'object' ? c.bridge : null,
                 orders: c.orders && typeof c.orders === 'object' ? c.orders : {},
                 uiAlert: c.uiAlert && typeof c.uiAlert === 'object' ? c.uiAlert : null,
+                payouts: c.payouts && typeof c.payouts === 'object' ? c.payouts : {},
                 updatedAt: parseInt(c.updatedAt) || 0
             };
         }
@@ -40213,6 +40226,11 @@ RESULTADOS:
         // ---- Precios ----
         function ivaPct() { const v = cfg.settings.commissionIva; return v === null || v === undefined || v === '' ? 21 : (parseFloat(v) || 0); }
         function commissionNow() { return peyaCommissionPct(todayISO(), cfg.settings.commissions); }
+        // Comisión con la que se calculan los precios: la fija elegida (settings.priceCommission) o, si no hay, la de hoy
+        function priceCommission() {
+            const v = cfg.settings.priceCommission;
+            return v === null || v === undefined || v === '' || isNaN(parseFloat(v)) ? commissionNow() : parseFloat(v);
+        }
         function promoById(id) { return (appState.promotions || []).find(p => p.id === id) || null; }
         function promoPrice(pr) {
             if (!pr) return 0;
@@ -40240,7 +40258,7 @@ RESULTADOS:
             return Math.round(peyaLineRecipe(l, optionIds, expand).reduce((s, r) => s + costOf(r.productId) * r.qty, 0) * 100) / 100;
         }
         function suggestedPrice(l) {
-            return peyaSuggestPrice(localPrice(l), commissionNow(), ivaPct(), cfg.settings.extraPct, parseFloat(cfg.settings.roundTo) || 0);
+            return peyaSuggestPrice(localPrice(l), priceCommission(), ivaPct(), cfg.settings.extraPct, parseFloat(cfg.settings.roundTo) || 0);
         }
         // Precio que debería tener en PedidosYa: el sugerido, o el fijo si se eligió así
         function targetPrice(l) {
@@ -40560,7 +40578,7 @@ RESULTADOS:
             const discount = parseFloat(document.getElementById('peya-order-discount').value) || 0;
             const lines = orderLines.filter(l => l.listingId && (parseFloat(l.qty) || 0) > 0)
                 .map(l => ({ listingId: l.listingId, qty: parseFloat(l.qty), price: parseFloat(l.price) || 0, options: (l.options || []).slice() }));
-            return { number, customer, discount, lines, peyaExtra: prefillKey ? { orderKey: prefillKey } : null };
+            return { number, customer, discount, lines, cash: !!orderForm.cash, peyaExtra: prefillKey ? { orderKey: prefillKey } : null };
         }
 
         async function submitOrder() {
@@ -40584,7 +40602,7 @@ RESULTADOS:
             if (f.peyaExtra && f.peyaExtra.orderKey) cloudUpdate({ ['orders.' + f.peyaExtra.orderKey + '.status']: 'cargado', ['orders.' + f.peyaExtra.orderKey + '.saleId']: r.sale.id, ['orders.' + f.peyaExtra.orderKey + '.loadedAt']: Date.now() });
             orderLines = [];
             prefillKey = null;
-            Object.assign(orderForm, { number: '', customer: '', discount: '', discountTouched: false });
+            Object.assign(orderForm, { number: '', customer: '', discount: '', discountTouched: false, cash: false });
             showNotification('✅ Pedido ' + f.number + ' cargado' + (r.missingCost.length ? ' (⚠️ hay artículos sin costo cargado: la ganancia no es exacta)' : ''), r.missingCost.length ? 'warning' : 'success', 7000);
             render();
         }
@@ -40679,7 +40697,17 @@ RESULTADOS:
             sale.peya.deductions = items.map(i => ({ productId: i.productId, name: i.name, units: i.quantity, ordered: i.orderedQuantity,
                 before: before[i.productId], after: stockOf(i.productId) }));
             const costTotal = items.reduce((s, i) => s + (i.batchBreakdown || []).reduce((t, b) => t + b.quantity * b.cost, 0), 0);
-            sale.profit = total - costTotal;
+            // Comisión de PedidosYa (+ IVA) sobre lo que pagó el cliente: se resta de la ganancia
+            const commission = Math.round(total * (sale.peya.commissionPct || 0) / 100 * (1 + ivaPct() / 100) * 100) / 100;
+            sale.peya.commission = commission;
+            sale.peya.iva = ivaPct();
+            sale.profit = total - costTotal - commission;
+            // Pagado en efectivo: el repartidor te da la plata (entra a la Caja ahora); PedidosYa
+            // descuenta la comisión de la liquidación de la semana
+            if (f.cash) {
+                appState.cash = (parseFloat(appState.cash) || 0) + total;
+                sale.peya.cashCollected = total;
+            }
             sale.invoiceBreakdown = { white: Math.round(saleWhiteTotal * 100) / 100, black: Math.round(saleBlackTotal * 100) / 100 };
             sale.itemInvoice = (itemBreakdown || []).map(b => ({ white: Math.round((b.white || 0) * 100) / 100, black: Math.round((b.black || 0) * 100) / 100 }));
             if (!appState.invoiceTracking) appState.invoiceTracking = { purchasedWhite: 0, purchasedBlack: 0, soldWhite: 0, soldBlack: 0, soldDebit: 0 };
@@ -40697,6 +40725,10 @@ RESULTADOS:
         // La compu principal, cuando el pedido está ACEPTADO, lo registra solo como venta (descuenta stock).
         // Si no reconoce algún producto, lo deja "por confirmar" con el motivo y avisa.
         const normName = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+        function isCashOrder(o) {
+            const t = [o.payment || ''].concat(o.comments || []).join(' ');
+            return /efectivo/i.test(t);
+        }
         function orderAccepted(o) { return !!o && !o.cancelled && (o.kind === 'aceptado' || !!o.acceptedAt || /acept|listo|entreg|camino|preparaci/i.test(o.state || '')); }
         function matchOrder(o) {
             const all = Object.values(cfg.listings).filter(l => !l.missing);
@@ -40763,7 +40795,7 @@ RESULTADOS:
                     const total = parseFloat(o.total) || 0;
                     const discount = total > 0 && total < sum - 0.5 ? Math.round((sum - total) * 100) / 100 : 0;
                     const number = String(o.shortCode || o.externalId || o.key) + (o.externalId ? ' (' + o.externalId + ')' : '');
-                    const r = await registerOrderSale({ number, customer: o.customer || '', discount, lines: m.lines,
+                    const r = await registerOrderSale({ number, customer: o.customer || '', discount, lines: m.lines, cash: isCashOrder(o),
                         peyaExtra: { orderKey: o.key, externalId: o.externalId || null, auto: true } }, {});
                     if (!r.ok) {
                         o.loadError = r.error || 'no se pudo cargar';
@@ -40793,7 +40825,7 @@ RESULTADOS:
             const m = matchOrder(o);
             orderLines = m.lines.map(l => ({ listingId: l.listingId, qty: l.qty, price: l.price, options: l.options.slice() }));
             prefillKey = key;
-            Object.assign(orderForm, { number: String(o.shortCode || '') + (o.externalId ? ' (' + o.externalId + ')' : ''), customer: o.customer || '', discount: '', discountTouched: false });
+            Object.assign(orderForm, { number: String(o.shortCode || '') + (o.externalId ? ' (' + o.externalId + ')' : ''), customer: o.customer || '', discount: '', discountTouched: false, cash: isCashOrder(o) });
             tab = 'pedido';
             try { showSection('peya'); } catch (_) {}
             render();
@@ -40825,6 +40857,133 @@ RESULTADOS:
                 });
         }
         window.peyaComandaOrders = comandaOrders;
+
+        // ==================== COBROS Y GANANCIAS ====================
+        // PedidosYa liquida por semana (lunes a domingo) y paga el día elegido de la semana siguiente.
+        // A cobrar de una semana = lo vendido − comisión (+IVA) − lo que ya cobraste en efectivo del repartidor.
+        // "Cobré": lo que te pagaron entra a la Cuenta; si es menos, la diferencia queda como descuento.
+        const DIAS = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'];
+        function payoutWeekday() { const v = parseInt(cfg.settings.payoutWeekday); return v >= 0 && v <= 6 ? v : 3; }
+        function weekStart(iso) { const d = new Date(iso + 'T12:00:00'); d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); return formatDateISO(d); }
+        function addDays(iso, n) { const d = new Date(iso + 'T12:00:00'); d.setDate(d.getDate() + n); return formatDateISO(d); }
+        function payDate(wk) { return addDays(wk, 7 + ((payoutWeekday() + 6) % 7)); }
+        function fmtD(iso) { const [y, m, d] = iso.split('-'); return d + '/' + m; }
+        function saleNumbers(s) {
+            const total = parseFloat(s.total) || 0;
+            const pct = s.peya && s.peya.commissionPct != null ? s.peya.commissionPct : peyaCommissionPct(s.date, cfg.settings.commissions);
+            const iva = s.peya && s.peya.iva != null ? s.peya.iva : ivaPct();
+            const commission = s.peya && s.peya.commission != null ? s.peya.commission : Math.round(total * pct / 100 * (1 + iva / 100) * 100) / 100;
+            const cost = (s.items || []).reduce((t, i) => t + (i.batchBreakdown || []).reduce((u, b) => u + b.quantity * b.cost, 0), 0);
+            const cash = (s.peya && s.peya.cashCollected) || 0;
+            return { total, pct, commission, cost: Math.round(cost * 100) / 100, cash, net: total - commission, profit: Math.round((total - cost - commission) * 100) / 100 };
+        }
+        function weeksData() {
+            const weeks = {};
+            for (const s of peyaSales()) {
+                if (!s.date) continue;
+                const wk = weekStart(s.date);
+                const w = weeks[wk] || (weeks[wk] = { wk, sales: [], total: 0, commission: 0, cash: 0, profit: 0 });
+                const n = saleNumbers(s);
+                w.sales.push({ s, n });
+                w.total += n.total; w.commission += n.commission; w.cash += n.cash; w.profit += n.profit;
+            }
+            const today = todayISO(), cur = weekStart(today);
+            return Object.values(weeks).map(w => {
+                const toCollect = Math.round((w.total - w.commission - w.cash) * 100) / 100;
+                const po = cfg.payouts[w.wk] || null;
+                return Object.assign(w, { toCollect, payout: po, current: w.wk === cur, payDate: payDate(w.wk), late: !po && w.wk !== cur && payDate(w.wk) < today });
+            }).sort((a, b) => (a.wk < b.wk ? 1 : -1));
+        }
+        // Para "Podés gastar o invertir hoy": lo que falta cobrar, el día que se cobra
+        function pendingPayouts() {
+            return weeksData().filter(w => !w.payout && w.toCollect > 0).map(w => ({ date: w.payDate, amount: w.toCollect, name: 'Cobro PedidosYa (semana del ' + fmtD(w.wk) + ')' }));
+        }
+        window.peyaPendingPayouts = pendingPayouts;
+        // Para la lista de movimientos de Caja y Cuenta de hoy
+        window.peyaCashMovements = day => peyaSales().filter(s => s.date === day && s.peya && s.peya.cashCollected).map(s => ({
+            type: 'income', concept: 'PedidosYa en efectivo (pedido ' + (s.peya.orderNumber || '') + ')', amount: s.peya.cashCollected, time: s.time || '', label: '🛵 PEDIDOSYA' }));
+        window.peyaBankMovements = day => Object.values(cfg.payouts || {}).filter(po => po && po.date === day && po.amount > 0).map(po => ({
+            type: 'income', concept: 'Cobro PedidosYa (semana del ' + fmtD(po.week) + ')', amount: po.amount, time: po.time || '', label: '🛵 PEDIDOSYA' }));
+        async function markPayout(wk) {
+            if (!isMasterDevice()) { showNotification('Los cobros se anotan desde la compu principal (ahí está la Cuenta).', 'error', 7000); return; }
+            const w = weeksData().find(x => x.wk === wk);
+            if (!w || w.payout) return;
+            const el = document.getElementById('peya-pay-' + wk);
+            const amount = Math.round((parseFloat(el && el.value) || 0) * 100) / 100;
+            if (!(amount >= 0) || (el && el.value === '')) { showNotification('Poné cuánto te pagaron', 'error'); return; }
+            const diff = Math.round((amount - w.toCollect) * 100) / 100;
+            if (!(await showConfirmModal('¿Anotar que PedidosYa te pagó $' + formatMoney(amount) + ' por la semana del ' + fmtD(wk) + '?\n\nEntra a la Cuenta.' + (diff < 0 ? '\nTe descontaron $' + formatMoney(-diff) + ' (queda anotado).' : diff > 0 ? '\nTe pagaron $' + formatMoney(diff) + ' de más de lo calculado.' : '')))) return;
+            appState.bank = (parseFloat(appState.bank) || 0) + amount;
+            saveToLocalStorage();
+            const po = { week: wk, expected: w.toCollect, amount, diff, date: todayISO(), time: new Date().toLocaleTimeString('es-ES'), at: Date.now(), user: appState.currentUser ? appState.currentUser.name : null };
+            cfg.payouts[wk] = po;
+            await cloudUpdate({ ['payouts.' + wk]: po });
+            addEvent({ type: 'cobro', name: 'Semana del ' + fmtD(wk), category: '', by: 'manual', result: 'ok', detail: 'Cobré $' + formatMoney(amount) + ' (calculado $' + formatMoney(w.toCollect) + (diff ? ', diferencia $' + formatMoney(diff) : '') + ')' });
+            try { renderAll(); } catch (_) {}
+            showNotification('✅ Cobro anotado: +$' + formatMoney(amount) + ' en la Cuenta', 'success');
+            render();
+        }
+        async function undoPayout(wk) {
+            if (!isMasterDevice()) { showNotification('Desde la compu principal', 'error'); return; }
+            const po = cfg.payouts[wk];
+            if (!po) return;
+            if (!(await showConfirmModal('¿Deshacer el cobro de $' + formatMoney(po.amount) + ' de la semana del ' + fmtD(wk) + '? Se saca de la Cuenta.'))) return;
+            appState.bank = (parseFloat(appState.bank) || 0) - (po.amount || 0);
+            saveToLocalStorage();
+            delete cfg.payouts[wk];
+            await cloudUpdate({ ['payouts.' + wk]: null });
+            try { renderAll(); } catch (_) {}
+            render();
+        }
+        function setPayoutWeekday(v) { cfg.settings.payoutWeekday = parseInt(v); saveSettings(); render(); }
+        function renderCobros() {
+            const weeks = weeksData();
+            const iva = ivaPct();
+            const comms = (cfg.settings.commissions || []).slice().sort((a, b) => (a.from < b.from ? -1 : 1));
+            const keep = pct => Math.round(1000 * (1 - pct / 100 * (1 + iva / 100)));
+            const periods = comms.map((c, i) => {
+                const to = comms[i + 1] ? addDays(comms[i + 1].from, -1) : null;
+                const ss = peyaSales().filter(s => s.date >= c.from && (!to || s.date <= to)).map(saleNumbers);
+                const sold = ss.reduce((t, n) => t + n.total, 0), prof = ss.reduce((t, n) => t + n.profit, 0);
+                return `<div class="bg-gray-50 rounded-xl p-3"><p class="text-xs text-gray-500">${c.from <= '2000-12-31' ? 'Hasta ' + (to ? fmtD(to) : 'hoy') : 'Desde ' + fmtD(c.from)}${to && c.from > '2000-12-31' ? ' hasta ' + fmtD(to) : ''} · ${c.pct}% + IVA</p>
+                    <p class="text-sm">De cada $1.000 vendidos te quedan <b>$${formatMoney(keep(c.pct))}</b></p>
+                    <p class="text-sm">Vendido $${formatMoney(sold)} · ganancia <b class="${prof < 0 ? 'text-red-600' : 'text-green-700'}">$${formatMoney(prof)}</b> (${ss.length} pedidos)</p></div>`;
+            }).join('');
+            const pend = weeks.filter(w => !w.payout && !w.current && w.toCollect > 0).reduce((t, w) => t + w.toCollect, 0);
+            const rows = weeks.map(w => {
+                const st = w.payout
+                    ? `<span class="text-green-700 font-bold">✔ Cobrado $${formatMoney(w.payout.amount)} el ${fmtD(w.payout.date)}</span>${w.payout.diff < 0 ? ` <span class="text-red-600 font-bold">· te descontaron $${formatMoney(-w.payout.diff)}</span>` : w.payout.diff > 0 ? ` <span class="text-blue-700">· $${formatMoney(w.payout.diff)} de más</span>` : ''}
+                       <button onclick="peyaUI.undoPayout('${w.wk}')" class="text-xs text-gray-400 underline ml-1">deshacer</button>`
+                    : w.current ? `<span class="text-gray-500">Semana en curso · se cobra el ${DIAS[payoutWeekday()]} ${fmtD(w.payDate)}</span>`
+                    : `<span class="${w.late ? 'text-red-600' : 'text-orange-600'} font-bold">${w.late ? '⚠️ Atrasado: ' : ''}Hay que cobrar $${formatMoney(w.toCollect)} el ${fmtD(w.payDate)}</span>
+                       <input id="peya-pay-${w.wk}" type="number" step="any" value="${w.toCollect}" class="border rounded px-2 py-1 w-28 text-sm ml-2">
+                       <button onclick="peyaUI.markPayout('${w.wk}')" class="bg-green-600 text-white text-xs font-bold px-2 py-1 rounded">Cobré</button>`;
+                const detail = w.sales.slice().sort((a, b) => (a.s.timestamp || 0) - (b.s.timestamp || 0)).map(({ s, n }) => `<tr class="border-t">
+                    <td class="py-1">${fmtD(s.date)}</td><td>${esc(s.peya.orderNumber || '')}${s.peya.customerName ? ' · ' + esc(s.peya.customerName) : ''}</td>
+                    <td class="text-right">$${formatMoney(n.total)}</td><td class="text-right text-red-600">−$${formatMoney(n.commission)} <span class="text-gray-400">(${n.pct}%+IVA)</span></td>
+                    <td class="text-right">${n.cash ? '💵 efectivo' : 'app'}</td><td class="text-right">$${formatMoney(n.cost)}</td>
+                    <td class="text-right font-bold ${n.profit < 0 ? 'text-red-600' : 'text-green-700'}">$${formatMoney(n.profit)}</td></tr>`).join('');
+                return `<div class="border rounded-xl p-3">
+                    <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
+                        <b>Semana ${fmtD(w.wk)} – ${fmtD(addDays(w.wk, 6))}</b>
+                        <span class="text-sm">${w.sales.length} pedidos · vendido $${formatMoney(w.total)} · comisión −$${formatMoney(w.commission)}${w.cash ? ' · efectivo ya cobrado $' + formatMoney(w.cash) : ''} · ganancia <b>$${formatMoney(w.profit)}</b></span>
+                    </div>
+                    <div class="mt-1 flex flex-wrap items-center gap-1 text-sm">${st}</div>
+                    <details class="mt-2"><summary class="text-xs text-gray-500 cursor-pointer">A cuánto se vendió cada pedido</summary>
+                        <table class="w-full text-xs mt-1"><tr class="text-gray-500"><th class="text-left">Fecha</th><th class="text-left">Pedido</th><th class="text-right">Vendido</th><th class="text-right">Comisión</th><th class="text-right">Pago</th><th class="text-right">Costo</th><th class="text-right">Ganancia</th></tr>${detail}</table>
+                    </details></div>`;
+            }).join('');
+            return `<div class="bg-white rounded-2xl shadow-sm p-4 space-y-3">
+                <div class="flex flex-wrap items-center gap-3">
+                    <h3 class="font-bold text-lg">💰 Cobros y ganancias de PedidosYa</h3>
+                    ${pend > 0 ? `<span class="bg-orange-100 text-orange-800 font-bold text-sm px-3 py-1 rounded-full">Falta cobrar $${formatMoney(pend)}</span>` : ''}
+                    <span class="ml-auto text-sm">Te pagan los <select onchange="peyaUI.setPayoutWeekday(this.value)" class="border rounded px-1">${DIAS.map((d, i) => `<option value="${i}" ${i === payoutWeekday() ? 'selected' : ''}>${d}</option>`).join('')}</select> por la semana anterior (lunes a domingo)</span>
+                </div>
+                <div class="grid md:grid-cols-2 gap-2">${periods}</div>
+                <p class="text-xs text-gray-500">La comisión es sobre lo que pagó el cliente (con la promo ya descontada). Los precios en PedidosYa se calculan con ${priceCommission()}% + IVA y no suben solos cuando cambia la comisión. Lo que falta cobrar entra en "Podés gastar o invertir hoy" el día que te pagan.</p>
+                ${rows || '<p class="text-gray-400 text-center py-6">Todavía no hay pedidos de PedidosYa cargados como venta.</p>'}
+            </div>`;
+        }
         // Aviso de la extensión: vio algo que no conoce en la página de pedidos (o se cerró la sesión)
         const UI_SEEN = 'kioscopro-peya-ui-seen';
         function uiAlertOpen() {
@@ -40927,6 +41086,7 @@ RESULTADOS:
                 appState.invoiceTracking.soldWhite -= (sale.invoiceBreakdown.white || 0);
                 appState.invoiceTracking.soldBlack -= (sale.invoiceBreakdown.black || 0);
             }
+            if (sale.peya && sale.peya.cashCollected) appState.cash = (parseFloat(appState.cash) || 0) - sale.peya.cashCollected;   // el efectivo vuelve al cliente
             const idx = appState.sales.indexOf(sale);
             appState.sales.splice(idx, 1);
             sale.anulada = true;
@@ -40967,7 +41127,7 @@ RESULTADOS:
             const root = document.getElementById('peya');
             if (!root) return;
             const s = cfg.settings;
-            const tabs = [['catalogo', 'Catálogo'], ['pedido', 'Cargar pedido'], ['metricas', 'Métricas'], ['movimientos', 'Movimientos']];
+            const tabs = [['catalogo', 'Catálogo'], ['pedido', 'Cargar pedido'], ['metricas', 'Cobros y ganancias'], ['movimientos', 'Movimientos']];
             root.innerHTML = `
                 <div class="bg-white rounded-2xl shadow-sm p-4 flex flex-wrap items-center gap-3">
                     <span class="px-3 py-1 rounded-full text-sm font-bold ${extOn() ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}">
@@ -40990,7 +41150,7 @@ RESULTADOS:
             const body = document.getElementById('peya-body');
             if (tab === 'catalogo') body.innerHTML = renderCatalog();
             else if (tab === 'pedido') body.innerHTML = renderOrder();
-            else if (tab === 'metricas') body.innerHTML = '<div class="bg-white rounded-2xl p-6 text-gray-500">Las métricas llegan en la etapa 2.</div>';
+            else if (tab === 'metricas') body.innerHTML = renderCobros();
             else body.innerHTML = renderMovementsBasic();
             if (editing) renderEditor();
         }
@@ -41361,6 +41521,7 @@ RESULTADOS:
                         <input id="peya-order-number" value="${esc(orderForm.number)}" oninput="peyaUI.orderForm('number',this.value)" placeholder="Número de pedido" class="border rounded-lg px-3 py-2 w-1/2 text-lg">
                         <input id="peya-order-customer" value="${esc(orderForm.customer)}" oninput="peyaUI.orderForm('customer',this.value)" placeholder="Nombre del cliente" class="border rounded-lg px-3 py-2 w-1/2 text-lg">
                     </div>
+                    <label class="flex items-center gap-2 text-sm"><input type="checkbox" ${orderForm.cash ? 'checked' : ''} onchange="peyaUI.orderForm('cash',this.checked)"> Lo pagó en <b>efectivo</b> (el repartidor me dio la plata: entra a la Caja)</label>
                     ${orderLines.map((ln, i) => {
                         const l = cfg.listings[ln.listingId];
                         const opts = l && Array.isArray(l.options) ? l.options : [];
@@ -41429,7 +41590,7 @@ RESULTADOS:
 
         window.peyaUI = {
             tab(k) { tab = k; render(); },
-            prefillOrder, markOrderReady, reprintOrder, dismissUiAlert, cancelPeyaOrder, hidePeyaOrder,
+            prefillOrder, markOrderReady, reprintOrder, dismissUiAlert, cancelPeyaOrder, hidePeyaOrder, markPayout, undoPayout, setPayoutWeekday,
             setAuto, setMode, toggle: toggleListing, cancelPending,
             edit: openEditor, closeEditor, saveEditor,
             addManual, submitOrder, voidOrder, orderLine, orderForm: setOrderForm,

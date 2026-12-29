@@ -13095,10 +13095,14 @@
                             <span class="text-xs font-bold px-2 py-1 rounded-full ${o.kp.cls}">${escapeHtml(o.kp.text)}</span>
                         </div>
                     </div>
+                    ${o.cash && !o.closed ? (o.cash.paid
+                        ? `<p class="text-sm font-bold text-green-700 mt-1">💵 El repartidor ya pagó $${formatMoney(o.cash.due)} en efectivo <button onclick="peyaUI.setCashPaid('${pk}', false)" class="text-xs text-gray-400 underline font-normal">deshacer</button></p>`
+                        : `<p class="text-sm font-bold text-orange-700 mt-1 bg-orange-100 rounded px-2 py-1 inline-block">💵 El repartidor tiene que pagar $${formatMoney(o.cash.due)} en EFECTIVO</p>`) : ''}
                     ${o.ready.done ? '<p class="text-xs font-bold text-green-700 mt-1">✅ Listo para la entrega (avisado en PedidosYa)</p>' : ''}
                     ${o.ready.pending ? '<p class="text-xs font-bold text-blue-700 mt-1">⏳ Marcando listo en PedidosYa…</p>' : ''}
                     ${o.ready.error ? `<p class="text-xs font-bold text-red-700 mt-1">⚠️ No se pudo marcar listo: ${escapeHtml(o.ready.error)}</p>` : ''}
                     <div class="flex flex-wrap gap-2 mt-2">
+                        ${o.cash && !o.cash.paid && !o.closed ? `<button onclick="peyaUI.setCashPaid('${pk}', true)" class="text-xs bg-white border-2 border-orange-400 px-2 py-1 rounded-lg font-bold hover:bg-orange-50">💵 Ya pagó el efectivo</button>` : ''}
                         ${o.ready.canAsk ? `<button onclick="peyaUI.markOrderReady('${pk}')" class="text-xs bg-white border px-2 py-1 rounded-lg font-bold hover:bg-green-50">✅ Marcar como Listo</button>` : ''}
                         ${o.closed ? '' : `<button onclick="peyaUI.reprintOrder('${pk}')" class="text-xs bg-white border px-2 py-1 rounded-lg font-bold hover:bg-blue-50">🖨️ Comanda otra vez</button>`}
                         ${o.sale && o.sale.toInvoice > 0 && !o.closed ? `<button onclick="facturarVenta('${o.sale.id}')" class="text-xs bg-white border px-2 py-1 rounded-lg font-bold hover:bg-purple-50">🧾 Facturar</button>` : ''}
@@ -40578,7 +40582,7 @@ RESULTADOS:
             const discount = parseFloat(document.getElementById('peya-order-discount').value) || 0;
             const lines = orderLines.filter(l => l.listingId && (parseFloat(l.qty) || 0) > 0)
                 .map(l => ({ listingId: l.listingId, qty: parseFloat(l.qty), price: parseFloat(l.price) || 0, options: (l.options || []).slice() }));
-            return { number, customer, discount, lines, cash: !!orderForm.cash, peyaExtra: prefillKey ? { orderKey: prefillKey } : null };
+            return { number, customer, discount, lines, cash: !!orderForm.cash, cashPaid: !!orderForm.cash && (prefillKey ? !!((cfg.orders || {})[prefillKey] || {}).cashPaid : true), peyaExtra: prefillKey ? { orderKey: prefillKey } : null };
         }
 
         async function submitOrder() {
@@ -40705,8 +40709,13 @@ RESULTADOS:
             // Pagado en efectivo: el repartidor te da la plata (entra a la Caja ahora); PedidosYa
             // descuenta la comisión de la liquidación de la semana
             if (f.cash) {
-                appState.cash = (parseFloat(appState.cash) || 0) + total;
-                sale.peya.cashCollected = total;
+                sale.peya.cashDue = total;
+                if (f.cashPaid) {
+                    appState.cash = (parseFloat(appState.cash) || 0) + total;
+                    sale.peya.cashCollected = total;
+                    sale.peya.cashPaidDate = date;
+                    sale.peya.cashPaidTime = new Date().toLocaleTimeString('es-ES');
+                }
             }
             sale.invoiceBreakdown = { white: Math.round(saleWhiteTotal * 100) / 100, black: Math.round(saleBlackTotal * 100) / 100 };
             sale.itemInvoice = (itemBreakdown || []).map(b => ({ white: Math.round((b.white || 0) * 100) / 100, black: Math.round((b.black || 0) * 100) / 100 }));
@@ -40759,8 +40768,31 @@ RESULTADOS:
             return { lines, problems };
         }
         const loadingOrders = new Set();
+        function applyCashPaid() {
+            let changed = false;
+            for (const o of Object.values(cfg.orders || {})) {
+                if (!o || !o.saleId) continue;
+                const sale = peyaSales().find(s => s.id === o.saleId);
+                if (!sale || !sale.peya || !sale.peya.cashDue) continue;
+                const collected = parseFloat(sale.peya.cashCollected) || 0;
+                if (o.cashPaid && !collected) {
+                    appState.cash = (parseFloat(appState.cash) || 0) + sale.peya.cashDue;
+                    sale.peya.cashCollected = sale.peya.cashDue;
+                    sale.peya.cashPaidDate = todayISO();
+                    sale.peya.cashPaidTime = new Date().toLocaleTimeString('es-ES');
+                    changed = true;
+                } else if (!o.cashPaid && collected) {   // se deshizo
+                    appState.cash = (parseFloat(appState.cash) || 0) - collected;
+                    sale.peya.cashCollected = 0;
+                    sale.peya.cashPaidDate = null;
+                    changed = true;
+                }
+            }
+            if (changed) { saveToLocalStorage(); try { renderAll(); } catch (_) {} }
+        }
         async function autoLoadOrders() {
             if (!isMasterDevice()) return;
+            try { applyCashPaid(); } catch (e) { console.warn('PedidosYa efectivo:', e); }
             for (const o of Object.values(cfg.orders || {})) {
                 if (!o || !o.key) continue;
                 if (o.cancelled && o.status === 'cargado' && !o.cancelNotified) {
@@ -40795,7 +40827,7 @@ RESULTADOS:
                     const total = parseFloat(o.total) || 0;
                     const discount = total > 0 && total < sum - 0.5 ? Math.round((sum - total) * 100) / 100 : 0;
                     const number = String(o.shortCode || o.externalId || o.key) + (o.externalId ? ' (' + o.externalId + ')' : '');
-                    const r = await registerOrderSale({ number, customer: o.customer || '', discount, lines: m.lines, cash: isCashOrder(o),
+                    const r = await registerOrderSale({ number, customer: o.customer || '', discount, lines: m.lines, cash: isCashOrder(o), cashPaid: !!o.cashPaid,
                         peyaExtra: { orderKey: o.key, externalId: o.externalId || null, auto: true } }, {});
                     if (!r.ok) {
                         o.loadError = r.error || 'no se pudo cargar';
@@ -40853,7 +40885,8 @@ RESULTADOS:
                     const ready = { done, pending, error: !done && !pending && er ? er.text : '', canAsk: !done && !pending && !closed && !!o.externalId };
                     const sale = o.saleId ? peyaSales().find(x => x.id === o.saleId) : null;
                     let toInvoice = 0; try { toInvoice = sale ? saleItemsSinFacturar(sale).length : 0; } catch (_) {}
-                    return Object.assign({}, o, { kp, ready, closed, sale: sale ? { id: sale.id, toInvoice } : null });
+                    const cash = isCashOrder(o) ? { due: parseFloat(o.total) || 0, paid: !!o.cashPaid } : null;
+                    return Object.assign({}, o, { kp, ready, closed, cash, sale: sale ? { id: sale.id, toInvoice } : null });
                 });
         }
         window.peyaComandaOrders = comandaOrders;
@@ -40874,7 +40907,7 @@ RESULTADOS:
             const iva = s.peya && s.peya.iva != null ? s.peya.iva : ivaPct();
             const commission = s.peya && s.peya.commission != null ? s.peya.commission : Math.round(total * pct / 100 * (1 + iva / 100) * 100) / 100;
             const cost = (s.items || []).reduce((t, i) => t + (i.batchBreakdown || []).reduce((u, b) => u + b.quantity * b.cost, 0), 0);
-            const cash = (s.peya && s.peya.cashCollected) || 0;
+            const cash = (s.peya && (s.peya.cashDue || s.peya.cashCollected)) || 0;
             return { total, pct, commission, cost: Math.round(cost * 100) / 100, cash, net: total - commission, profit: Math.round((total - cost - commission) * 100) / 100 };
         }
         function weeksData() {
@@ -40900,8 +40933,8 @@ RESULTADOS:
         }
         window.peyaPendingPayouts = pendingPayouts;
         // Para la lista de movimientos de Caja y Cuenta de hoy
-        window.peyaCashMovements = day => peyaSales().filter(s => s.date === day && s.peya && s.peya.cashCollected).map(s => ({
-            type: 'income', concept: 'PedidosYa en efectivo (pedido ' + (s.peya.orderNumber || '') + ')', amount: s.peya.cashCollected, time: s.time || '', label: '🛵 PEDIDOSYA' }));
+        window.peyaCashMovements = day => peyaSales().filter(s => s.peya && s.peya.cashCollected && (s.peya.cashPaidDate || s.date) === day).map(s => ({
+            type: 'income', concept: 'PedidosYa: efectivo del repartidor (pedido ' + (s.peya.orderNumber || '') + ')', amount: s.peya.cashCollected, time: s.peya.cashPaidTime || s.time || '', label: '🛵 PEDIDOSYA' }));
         window.peyaBankMovements = day => Object.values(cfg.payouts || {}).filter(po => po && po.date === day && po.amount > 0).map(po => ({
             type: 'income', concept: 'Cobro PedidosYa (semana del ' + fmtD(po.week) + ')', amount: po.amount, time: po.time || '', label: '🛵 PEDIDOSYA' }));
         async function markPayout(wk) {
@@ -41042,6 +41075,17 @@ RESULTADOS:
             if (o.status === 'por confirmar' && !o.test && !o.cancelled && !(await showConfirmModal('Este pedido todavía no está cargado como venta. ¿Quitarlo igual de la lista?'))) return;
             o.hidden = true;
             await cloudUpdate({ ['orders.' + key + '.hidden']: true });
+            try { renderPedidos(); } catch (_) {}
+        }
+        // El repartidor pagó (o no) el efectivo del pedido: lo aplica la compu principal (entra o sale de la Caja)
+        async function setCashPaid(key, paid) {
+            const o = (cfg.orders || {})[key];
+            if (!o) return;
+            if (!paid && !(await showConfirmModal('¿Marcar que el repartidor NO pagó todavía el efectivo del pedido #' + (o.shortCode || '') + '? Si ya había entrado a la Caja, se saca.'))) return;
+            o.cashPaid = paid ? { at: Date.now(), by: 'kiosco' } : null;
+            await cloudUpdate({ ['orders.' + key + '.cashPaid']: o.cashPaid });
+            if (isMasterDevice()) applyCashPaid();
+            else if (paid) showNotification('Anotado. El efectivo entra a la Caja en la compu principal.', 'success', 6000);
             try { renderPedidos(); } catch (_) {}
         }
         // "Comanda otra vez": la imprime la app de tickets (con lo último que tenga el pedido)
@@ -41590,7 +41634,7 @@ RESULTADOS:
 
         window.peyaUI = {
             tab(k) { tab = k; render(); },
-            prefillOrder, markOrderReady, reprintOrder, dismissUiAlert, cancelPeyaOrder, hidePeyaOrder, markPayout, undoPayout, setPayoutWeekday,
+            prefillOrder, markOrderReady, reprintOrder, dismissUiAlert, cancelPeyaOrder, hidePeyaOrder, markPayout, undoPayout, setPayoutWeekday, setCashPaid,
             setAuto, setMode, toggle: toggleListing, cancelPending,
             edit: openEditor, closeEditor, saveEditor,
             addManual, submitOrder, voidOrder, orderLine, orderForm: setOrderForm,

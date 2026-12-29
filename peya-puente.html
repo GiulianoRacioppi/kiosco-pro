@@ -457,9 +457,10 @@ function onOrdersState(s) {
 async function onOrderRead(o) {
   if (!cfg || !o) return;
   const k = orderKey(o);
-  const cur = (cfg.orders || {})[k];
+  let cur = (cfg.orders || {})[k];
   const clean = JSON.parse(JSON.stringify(o));
   delete clean.page; delete clean.remaining;
+  if (cur && cur.test && o.test && Date.now() - (cur.lastSeen || 0) > 10 * 60000) cur = null;   // otro pedido de prueba (PedidosYa repite el número)
   if (!cur) {
     await update({ ['orders.' + k]: Object.assign(clean, { key: k, firstSeen: Date.now(), lastSeen: Date.now(), status: 'por confirmar' }) });
     await addEvent({ type: 'pedido', name: '#' + (o.shortCode || '') + ' ' + (o.customer || ''), category: '', by: 'auto', result: 'leído',

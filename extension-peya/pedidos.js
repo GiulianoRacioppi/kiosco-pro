@@ -202,7 +202,7 @@
   async function autoAccept() {
     if (acceptMode === 'off' || autoBusy) return;
     const tiles = Array.from(document.querySelectorAll('#new-orders wk-order-new-tile'));
-    if (!tiles.length && !newModal()) return;
+    if (!tiles.length && !newModal()) { triedAccept.clear(); return; }
     autoBusy = true;
     try {
       let modal = newModal();
@@ -238,6 +238,7 @@
   async function autoReadAccepted() {
     if (autoBusy || drawerOpen() || !document.querySelector('#accepted-orders')) return;
     const tiles = Array.from(document.querySelectorAll('#accepted-orders wk-order-active-tile'));
+    if (!tiles.length) readIds.clear();
     const tile = tiles.find(t => { const id = orderId(txt(t.querySelector('.order-id'))); return id && !readIds.has(id); });
     if (!tile) return;
     const id = orderId(txt(tile.querySelector('.order-id')));

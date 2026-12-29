@@ -62,7 +62,7 @@
         <option value="off">No (los acepto yo)</option><option value="simulacion">Simulación (avisa qué aceptaría)</option><option value="real">Sí, aceptar solo</option></select>
       <span class="muted">Solo toca "Aceptar" en la ventana del pedido nuevo (nunca Rechazar ni Listo para la entrega). Si algo no cierra, no lo acepta y suena.</span></p>
     <p class="muted">La extensión solo LEE la página de pedidos (nunca acepta, rechaza ni marca listo). Cada pedido que abrís ahí se anota solo acá y en Kiosco Pro.</p>
-    <p style="margin:8px 0"><button class="ghost" id="rec-btn" onclick="toggleRecord()">⏺ Grabar pantallas de pedidos</button>
+    <p style="margin:8px 0"><button class="ghost" id="rec-btn" onclick="toggleRecord()">⏺ Grabar pantallas (pedidos y menú)</button>
       <button class="primary" onclick="sendRecording()">Enviar grabación a Claude</button>
       <button class="ghost" onclick="copyRecording()">Copiar grabación</button> <span id="rec-state" class="muted"></span></p>
     <div id="orders-list"></div>
@@ -213,7 +213,7 @@ window.addEventListener('message', async ev => {
   else if (m.type === 'readyResult') await onReadyResult(m);
   else if (m.type === 'uiUnknown') await onUiUnknown(m);
   else if (m.type === 'recordData') await onRecordData(m.list || []);
-  else if (m.type === 'recordState') { clearTimeout(recWait); recOn = m.on; $('rec-btn').textContent = m.on ? '⏹ Terminar grabación' : '⏺ Grabar pantallas de pedidos'; $('rec-state').textContent = (m.on ? 'Grabando… ' : 'Grabación: ') + m.count + ' pantalla(s)'; }
+  else if (m.type === 'recordState') { clearTimeout(recWait); recOn = m.on; $('rec-btn').textContent = m.on ? '⏹ Terminar grabación' : '⏺ Grabar pantallas (pedidos y menú)'; $('rec-state').textContent = (m.on ? 'Grabando… ' : 'Grabación: ') + m.count + ' pantalla(s)'; }
   else if (m.type === 'ordersSnapshot') { $('action-msg').textContent = 'Entró un pedido (' + m.reason + '): guardé cómo se ve la página.'; }
 });
 setInterval(() => {

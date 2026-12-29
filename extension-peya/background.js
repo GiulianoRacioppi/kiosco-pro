@@ -394,6 +394,11 @@ async function setRecording(on) {
       try { await chrome.scripting.executeScript({ target: { tabId: t.id }, files: ['pedidos.js'] }); } catch (_) {}
       chrome.tabs.sendMessage(t.id, { type: 'record', on }, () => { void chrome.runtime.lastError; });
     }
+    // También el portal del menú (para grabar, por ejemplo, cómo se crea un producto)
+    for (const t of await chrome.tabs.query({ url: PORTAL })) {
+      try { await chrome.scripting.executeScript({ target: { tabId: t.id }, files: ['portal.js'] }); } catch (_) {}
+      chrome.tabs.sendMessage(t.id, { type: 'record', on }, () => { void chrome.runtime.lastError; });
+    }
   } catch (_) {}
   const s = await chrome.storage.local.get('record');
   send({ type: 'recordState', on, count: (s.record || []).length });

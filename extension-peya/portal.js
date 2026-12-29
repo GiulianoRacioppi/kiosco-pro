@@ -4,8 +4,10 @@
 // estrictos). NUNCA toca promociones, pedidos, el estado del local ni ningún otro botón.
 // No llama a servidores ni lee cookies o tokens: solo mira la página.
 (function () {
-  if (window.__peyaPortalLoaded) return;
-  window.__peyaPortalLoaded = true;
+  // Una copia por versión (si se actualiza la extensión, la nueva se engancha aunque haya quedado la vieja)
+  const VER = (chrome.runtime && chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '?';
+  if (window.__peyaPortalLoaded === VER) return;
+  window.__peyaPortalLoaded = VER;
 
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   // Comparación exacta: respeta acentos ("Panaderia" ≠ "Panadería"); solo unifica espacios.
@@ -506,8 +508,9 @@
   }
 
   // ---------- Diagnóstico: estructura de la página, sin datos de clientes ----------
-  function diag() {
+  function diag(compact) {
     const out = [];
+    const NOISE = /^(ng-star-inserted|ng-tns-|ng-trigger|cdk-|mat-|css-|sc-|jss)/;
     out.push('URL: ' + location.origin + location.pathname);
     out.push('Ventana: ' + window.innerWidth + 'x' + window.innerHeight);
     const { layout, list } = categoryCandidates();
@@ -526,11 +529,11 @@
       count++;
       const attrs = [];
       if (el.id) attrs.push('#' + el.id.slice(0, 30));
-      if (typeof el.className === 'string' && el.className) attrs.push('.' + el.className.trim().split(/\s+/).slice(0, 3).join('.').slice(0, 60));
-      ['role', 'aria-expanded', 'aria-selected', 'aria-controls', 'data-testid', 'type'].forEach(a => { if (el.hasAttribute(a)) attrs.push(a + '=' + String(el.getAttribute(a)).slice(0, 30)); });
+      if (typeof el.className === 'string' && el.className) { const cl = el.className.trim().split(/\s+/).filter(c => !compact || !NOISE.test(c)); if (cl.length) attrs.push('.' + cl.slice(0, 3).join('.').slice(0, 60)); }
+      ['role', 'aria-expanded', 'aria-selected', 'aria-controls', 'aria-label', 'data-testid', 'type', 'name', 'placeholder'].forEach(a => { if (el.hasAttribute(a)) attrs.push(a + '=' + String(el.getAttribute(a)).slice(0, 30)); });
       if (el.matches('input[type=checkbox]')) attrs.push(el.checked ? 'CHECKED' : 'unchecked');
       const own = Array.from(el.childNodes).filter(n => n.nodeType === 3).map(n => clean(n.textContent)).join(' ').slice(0, 40);
-      out.push('  '.repeat(Math.min(depth, 12)) + el.tagName.toLowerCase() + (attrs.length ? ' ' + attrs.join(' ') : '') + (own ? ' "' + own + '"' : ''));
+      out.push((compact ? ' ' : '  ').repeat(Math.min(depth, compact ? 30 : 12)) + el.tagName.toLowerCase() + (attrs.length ? ' ' + attrs.join(' ') : '') + (own ? ' "' + own + '"' : ''));
       if (el.tagName === 'IFRAME') out.push('  '.repeat(Math.min(depth + 1, 12)) + '[iframe ' + (function () { try { const u = new URL(el.src, location.href); return u.origin + u.pathname; } catch (_) { return el.src; } })() + ']');
       if (el.shadowRoot) { out.push('  '.repeat(Math.min(depth + 1, 12)) + '#shadow'); Array.from(el.shadowRoot.children).forEach(c => walk(c, depth + 2)); }
       Array.from(el.children).forEach(c => walk(c, depth + 1));
@@ -543,8 +546,27 @@
   function progress(text) { try { chrome.runtime.sendMessage({ type: 'progress', text }); } catch (_) {} }
 
   let busy = false;
+  // ---------- Grabación: una foto de la estructura cada vez que cambia la pantalla del menú ----------
+  let recording = false, lastSig = '';
+  function screenSig() {
+    const vis = sel => Array.from(document.querySelectorAll(sel)).filter(visible);
+    const dialogs = vis('[role=dialog], [role=alertdialog], [class*="drawer" i], [class*="modal" i]');
+    const heads = vis('h1, h2, h3, [role=heading]').map(h => clean(h.textContent).slice(0, 30)).slice(0, 6).join('/');
+    return [location.pathname, dialogs.length, vis('input, textarea, select').length, vis('button').length, heads].join('|');
+  }
+  function recordTick() {
+    if (!recording) return;
+    const s = screenSig();
+    if (s === lastSig) return;
+    lastSig = s;
+    setTimeout(() => { try { chrome.runtime.sendMessage({ type: 'ordersRecord', sig: 'MENÚ ' + s, text: diag(true) }); } catch (_) {} }, 700);
+  }
+  new MutationObserver(() => { clearTimeout(recordTick.t); recordTick.t = setTimeout(recordTick, 500); })
+    .observe(document.documentElement, { subtree: true, childList: true });
+
   chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
     if (msg.type === 'diag') { reply({ text: diag() }); return; }
+    if (msg.type === 'record') { recording = !!msg.on; lastSig = ''; if (recording) recordTick(); reply({ ok: true }); return; }
     if (busy) { reply({ ok: false, error: 'El portal está ocupado con otra tarea' }); return; }
     busy = true;
     const job = msg.type === 'readAll' ? readAll() : msg.type === 'locate' ? locate(msg.category, msg.name).then(x => { delete x._item; return x; })

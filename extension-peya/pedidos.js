@@ -105,7 +105,9 @@
     if (!itemsRoot) return null;
     // Dos ventanas: wk-order-recent-modal (Pedidos recientes) y wk-order-active-modal (pedido en curso)
     const box = itemsRoot.closest('wk-order-recent-modal, wk-order-active-modal, wk-order-new-modal, .wk-ui-drawer, [role=dialog], mat-dialog-container') || document.body;
-    const kind = box.matches('wk-order-active-modal') ? 'aceptado' : box.matches('wk-order-recent-modal') ? 'reciente' : 'otro';
+    const kind = box.matches('wk-order-active-modal') || box.querySelector('wk-order-active-modal') ? 'aceptado'
+      : box.matches('wk-order-recent-modal') || box.querySelector('wk-order-recent-modal') ? 'reciente'
+      : box.querySelector('wk-order-new-modal') || box.closest('wk-order-new-modal') ? 'nuevo' : 'otro';
     const header = box.querySelector('[data-test=order-header], wk-order-modal-content-header');
     const title = txt(header && header.querySelector('.header'));                 // "Pedido n.º 26"
     const shortCode = ((title.match(/(\d+)\s*$/) || [])[1]) || null;
@@ -164,12 +166,96 @@
 
   let last = null;
   let lastDetailKey = '', lastRecentKey = '';
+  // ---------- Lectura automática de los pedidos ACEPTADOS ----------
+  // Cuando aparece un pedido en "Aceptado" que todavía no se leyó, se abre su detalle (clic en el
+  // número del pedido, NUNCA en "Listo para la entrega"), se lee y se cierra con la flecha/cruz.
+  // Si hay cualquier ventana abierta (la estás usando vos, o el tutorial) no hace nada.
+  const readIds = new Set();
+  let autoBusy = false;
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  async function waitFor(fn, ms) { const t0 = Date.now(); while (Date.now() - t0 < ms) { const v = fn(); if (v) return v; await sleep(250); } return fn(); }
+  const drawerOpen = () => !!document.querySelector('.wk-ui-drawer.opened, mat-dialog-container, .shepherd-element.shepherd-enabled');
+  // ---------- Aceptar pedidos solo (lo elegís en la página puente: no / simulación / sí) ----------
+  // Solo toca el botón "Aceptar" de la ventana del pedido NUEVO, con retiro a tiempo fijo
+  // (wk-order-fix-modal-footer-accept-button). Nunca "Rechazar", nunca "Listo para la entrega".
+  // Si algo no coincide (otro pedido, sin productos, pide elegir tiempo) no toca nada y avisa.
+  let acceptMode = 'off';
+  const triedAccept = new Set();
+  const newModal = () => Array.from(document.querySelectorAll('wk-order-new-modal')).find(visible) || null;
+  const tileCode = t => clean(((t.querySelector('.order-id') || {}).textContent) || '');
+  function acceptButton(modal) {
+    const footer = modal.querySelector('wk-order-modal-footer-accept-button');
+    if (!footer) return { error: 'no encontré el pie con el botón Aceptar' };
+    if (!footer.querySelector('wk-order-fix-modal-footer-accept-button')) return { error: 'la ventana pide elegir el tiempo de preparación: aceptalo vos' };
+    const btns = Array.from(footer.querySelectorAll('button')).filter(b => visible(b) && clean(txt(b.querySelector('.label')) || '') === 'Aceptar');
+    if (btns.length !== 1) return { error: 'no encontré UN botón "Aceptar" (' + btns.length + ')' };
+    if (btns[0].disabled) return { error: 'el botón Aceptar está deshabilitado' };
+    return { btn: btns[0] };
+  }
+  async function autoAccept() {
+    if (acceptMode === 'off' || autoBusy) return;
+    const tiles = Array.from(document.querySelectorAll('#new-orders wk-order-new-tile'));
+    if (!tiles.length && !newModal()) return;
+    autoBusy = true;
+    try {
+      let modal = newModal();
+      if (!modal) {
+        if (document.querySelector('.wk-ui-drawer.opened')) return;          // estás mirando otro pedido
+        const t = tiles.find(x => !triedAccept.has('tile:' + tileCode(x)));
+        if (!t) return;
+        triedAccept.add('tile:' + tileCode(t));
+        const open = t.querySelector('wk-order-tile-info button');
+        if (!open) return;
+        open.click();                                                          // abre la ventana del pedido (no acepta)
+        modal = await waitFor(newModal, 6000);
+        if (!modal) { send({ type: 'acceptResult', ok: false, detail: 'No se abrió la ventana del pedido ' + tileCode(t) }); return; }
+      }
+      await sleep(600);
+      const d = readOrderDetail();
+      if (!d || !d.items.length) { send({ type: 'acceptResult', ok: false, detail: 'No pude leer los productos del pedido nuevo: no lo acepto.' }); return; }
+      const key = d.externalId || d.shortCode;
+      if (triedAccept.has(key)) return;
+      triedAccept.add(key);
+      send({ type: 'orderRead', order: d });
+      const a = acceptButton(modal);
+      if (a.error) { send({ type: 'acceptResult', ok: false, order: d, detail: 'Pedido #' + (d.shortCode || '') + ': ' + a.error + '. No lo acepté.' }); return; }
+      if (acceptMode !== 'real') {
+        send({ type: 'acceptResult', ok: true, simulated: true, order: d, detail: 'Simulación: aceptaría el pedido #' + (d.shortCode || '') + ' (' + d.items.map(i => i.qty + ' × ' + i.name).join(', ') + '). Aceptalo vos.' });
+        return;                                                                // la ventana queda abierta para que lo aceptes vos
+      }
+      a.btn.click();                                                           // ÚNICO clic: Aceptar
+      const closed = await waitFor(() => (!newModal() || !document.body.contains(a.btn)) ? true : null, 12000);
+      send({ type: 'acceptResult', ok: !!closed, order: d, detail: closed ? 'Acepté el pedido #' + (d.shortCode || '') + '.' : 'Toqué Aceptar en el pedido #' + (d.shortCode || '') + ' pero la ventana no se cerró: revisalo.' });
+    } finally { autoBusy = false; }
+  }
+  async function autoReadAccepted() {
+    if (autoBusy || drawerOpen() || !document.querySelector('#accepted-orders')) return;
+    const tiles = Array.from(document.querySelectorAll('#accepted-orders wk-order-active-tile'));
+    const tile = tiles.find(t => { const id = orderId(txt(t.querySelector('.order-id'))); return id && !readIds.has(id); });
+    if (!tile) return;
+    const id = orderId(txt(tile.querySelector('.order-id')));
+    const target = tile.querySelector('.short-code') || tile.querySelector('.main-info');
+    readIds.add(id);   // se intenta una sola vez por pedido (si falla, lo abrís vos y se lee igual)
+    if (!target || target.closest('button, wk-order-dispatch-on-tile, wk-ui-order-tile-cta-button')) return;
+    autoBusy = true;
+    try {
+      target.click();
+      const d = await waitFor(() => { const x = readOrderDetail(); return x && x.externalId === id && x.items.length ? x : null; }, 8000);
+      if (d) { lastDetailKey = JSON.stringify(d); send({ type: 'orderRead', order: d, auto: true }); }
+      // Cerrar: la flecha/cruz de arriba del detalle (nunca botones de abajo)
+      const drawer = document.querySelector('.wk-ui-drawer.opened');
+      const close = drawer && (drawer.querySelector('[data-test=close-icon]') || drawer.querySelector('header .left-icon, .title-bar .left-icon'));
+      if (close && !close.closest('footer, button.cta-button')) close.click();
+      await sleep(800);
+    } finally { autoBusy = false; }
+  }
   function send(msg) { try { chrome.runtime.sendMessage(msg); } catch (_) {} }
   function check() {
     // Detalle abierto → mandar el pedido leído (una vez por pedido y estado)
     const d = readOrderDetail();
     if (d) {
       const k = JSON.stringify(d);
+      if (d.externalId) readIds.add(d.externalId);
       if (k !== lastDetailKey) { lastDetailKey = k; send({ type: 'orderRead', order: d }); }
     }
     if (/^\/recent-orders/.test(location.pathname)) {
@@ -193,6 +279,26 @@
   new MutationObserver(() => { clearTimeout(check.t); check.t = setTimeout(check, 400); })
     .observe(document.documentElement, { subtree: true, childList: true, characterData: true });
   setInterval(check, 5000);
+  setInterval(() => { autoAccept().then(() => autoReadAccepted()).catch(() => {}); }, 4000);
+
+  // ---------- Grabación: una foto de la estructura cada vez que cambia la pantalla ----------
+  let recording = false, lastSig = '';
+  function screenSig() {
+    const has = s => document.querySelector(s) ? 1 : 0;
+    const sh = document.querySelector('.shepherd-element.shepherd-enabled .shepherd-title');
+    return [location.pathname, has('wk-order-new-modal'), has('wk-order-active-modal'), has('wk-order-recent-modal'), has('.wk-ui-drawer.opened'),
+      document.querySelectorAll('mat-dialog-container').length, document.querySelectorAll('snack-bar-container').length,
+      countIn('#new-orders'), countIn('#accepted-orders'), sh ? clean(sh.textContent) : ''].join('|');
+  }
+  function recordTick() {
+    if (!recording) return;
+    const s = screenSig();
+    if (s === lastSig) return;
+    lastSig = s;
+    setTimeout(() => send({ type: 'ordersRecord', sig: s, text: diag() }), 700);   // esperar a que termine de dibujarse
+  }
+  new MutationObserver(() => { clearTimeout(recordTick.t); recordTick.t = setTimeout(recordTick, 500); })
+    .observe(document.documentElement, { subtree: true, childList: true });
   // Latido: el estado se manda cada 30 s aunque no cambie (así la página puente lo ve aunque se recargue)
   setInterval(() => send(Object.assign({ type: 'ordersState' }, readState())), 30000);
   check();
@@ -200,6 +306,8 @@
   chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
     if (msg.type === 'ordersDiag') { reply({ ok: true, text: diag() }); return; }
     if (msg.type === 'ordersPing') { reply({ ok: true, url: location.pathname }); return; }
+    if (msg.type === 'record') { recording = !!msg.on; lastSig = ''; if (recording) recordTick(); reply({ ok: true }); return; }
+    if (msg.type === 'acceptMode') { acceptMode = ['off', 'simulacion', 'real'].includes(msg.mode) ? msg.mode : 'off'; reply({ ok: true, mode: acceptMode }); return; }
   });
   window.__peyaPedidos = { v: VER, diag, readOrderDetail, readRecentRows };
 })();

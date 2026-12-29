@@ -57,7 +57,13 @@
   <section class="card" style="grid-column:1/-1">
     <h2>Pedidos de PedidosYa</h2>
     <div id="orders-state"></div>
+    <p style="margin:8px 0"><b>Aceptar pedidos solo:</b>
+      <select id="accept-mode" onchange="setAcceptMode(this.value)" style="font:inherit;padding:6px;border-radius:10px;border:1px solid #ccc">
+        <option value="off">No (los acepto yo)</option><option value="simulacion">Simulación (avisa qué aceptaría)</option><option value="real">Sí, aceptar solo</option></select>
+      <span class="muted">Solo toca "Aceptar" en la ventana del pedido nuevo (nunca Rechazar ni Listo para la entrega). Si algo no cierra, no lo acepta y suena.</span></p>
     <p class="muted">La extensión solo LEE la página de pedidos (nunca acepta, rechaza ni marca listo). Cada pedido que abrís ahí se anota solo acá y en Kiosco Pro.</p>
+    <p style="margin:8px 0"><button class="ghost" id="rec-btn" onclick="toggleRecord()">⏺ Grabar pantallas de pedidos</button>
+      <button class="ghost" onclick="copyRecording()">Copiar grabación</button> <span id="rec-state" class="muted"></span></p>
     <div id="orders-list"></div>
   </section>
   <section class="card" style="grid-column:1/-1;border:2px solid #fa0050">
@@ -179,7 +185,8 @@ function queue() {
 }
 function sendQueue() {
   if (!cfg) return;
-  toExt({ type: 'queue', items: queue(), mode: (cfg.settings && cfg.settings.mode) || 'simulacion', priceMode: (cfg.settings && cfg.settings.priceMode) || 'simulacion' });
+  toExt({ type: 'queue', items: queue(), mode: (cfg.settings && cfg.settings.mode) || 'simulacion', priceMode: (cfg.settings && cfg.settings.priceMode) || 'simulacion',
+    acceptMode: (cfg.settings && cfg.settings.acceptMode) || 'off' });
 }
 setInterval(sendQueue, 15000);
 
@@ -200,6 +207,8 @@ window.addEventListener('message', async ev => {
   else if (m.type === 'orders') onOrdersState(m);
   else if (m.type === 'orderRead') await onOrderRead(m.order);
   else if (m.type === 'ordersRecent') await onOrdersRecent(m.rows);
+  else if (m.type === 'acceptResult') await onAcceptResult(m);
+  else if (m.type === 'recordState') { recOn = m.on; $('rec-btn').textContent = m.on ? '⏹ Terminar grabación' : '⏺ Grabar pantallas de pedidos'; $('rec-state').textContent = (m.on ? 'Grabando… ' : 'Grabación: ') + m.count + ' pantalla(s)'; }
   else if (m.type === 'ordersSnapshot') { $('action-msg').textContent = 'Entró un pedido (' + m.reason + '): guardé cómo se ve la página.'; }
 });
 setInterval(() => {
@@ -412,6 +421,7 @@ window.showPriceNow = () => {
 function render() {
   renderTestSelect();
   renderOrders();
+  renderAcceptMode();
   const mode = (cfg.settings && cfg.settings.mode) || 'simulacion';
   $('st-mode').textContent = mode === 'real' ? 'MODO REAL' : 'Modo simulación';
   $('st-mode').className = 'pill ' + (mode === 'real' ? 'bad' : 'warn');
@@ -457,6 +467,11 @@ async function onOrderRead(o) {
     if (o.state && o.state !== cur.state) f['orders.' + k + '.state'] = o.state;
     if (o.items && o.items.length && JSON.stringify(o.items) !== JSON.stringify(cur.items)) f['orders.' + k + '.items'] = clean.items;
     if (o.customer && !cur.customer) f['orders.' + k + '.customer'] = o.customer;
+    if (o.kind && o.kind !== cur.kind) f['orders.' + k + '.kind'] = o.kind;
+    if (o.test && !cur.test) f['orders.' + k + '.test'] = true;
+    if (o.total != null && cur.total == null) f['orders.' + k + '.total'] = o.total;
+    if (o.payment && !cur.payment) f['orders.' + k + '.payment'] = o.payment;
+    if (cur.status === 'sin detalle' && o.items && o.items.length) f['orders.' + k + '.status'] = 'por confirmar';
     if (/cancel/i.test(o.state || '') && !cur.cancelled) {
       f['orders.' + k + '.cancelled'] = true;
       if (cur.status === 'cargado') showAlert('PedidosYa CANCELÓ el pedido #' + (o.shortCode || '') + ' que ya está cargado en Kiosco Pro: anulalo ahí.');
@@ -509,6 +524,26 @@ function renderOrders() {
     : '<p class="muted">Todavía no se leyó ningún pedido. Se anotan solos cuando abrís un pedido en la página de pedidos.</p>';
 }
 setInterval(renderOrdersState, 30000);
+let recOn = false;
+window.copyRecording = () => { $('action-msg').textContent = 'Copiando grabación…'; toExt({ type: 'recordCopy' }); };
+window.toggleRecord = () => {
+  if (Date.now() - extAlive > 60000) { $('action-msg').textContent = '✖ La extensión no está conectada.'; return; }
+  toExt({ type: recOn ? 'recordStop' : 'recordStart' });
+};
+window.setAcceptMode = async v => {
+  if (v === 'real' && !confirm('¿Que la extensión ACEPTE SOLA los pedidos nuevos de PedidosYa? Solo toca "Aceptar". Podés volver a "No" cuando quieras.')) { renderAcceptMode(); return; }
+  await update({ 'settings.acceptMode': v });
+  await addEvent({ type: 'aceptar', name: '', category: '', by: 'manual', result: 'ok', detail: 'Aceptar pedidos solo: ' + v });
+  sendQueue();
+};
+function renderAcceptMode() { const s = $('accept-mode'); if (s && cfg) s.value = (cfg.settings && cfg.settings.acceptMode) || 'off'; }
+async function onAcceptResult(m) {
+  const o = m.order || {};
+  await addEvent({ type: 'aceptar', name: '#' + (o.shortCode || '') + ' ' + (o.customer || ''), category: '', by: 'auto',
+    result: m.simulated ? 'simulado' : m.ok ? 'ok' : 'error', detail: m.detail || '' });
+  if (!m.ok) showAlert(m.detail || 'No pude aceptar el pedido');
+  else $('action-msg').textContent = (m.simulated ? '🧪 ' : '✔ ') + (m.detail || '');
+}
 </script>
 </body>
 </html>

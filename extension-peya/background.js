@@ -32,7 +32,8 @@ chrome.runtime.onMessage.addListener((m, sender) => {
   if (m && m.type === 'progress' && sender.tab) status(m.text);
   if (m && m.type === 'ordersState' && sender.tab) { ordersState = Object.assign({ at: Date.now() }, m); send(Object.assign({}, m, { type: 'orders' })); }
   if (m && m.type === 'ordersSnapshot' && sender.tab) saveOrdersSnapshot(m);
-  if (m && (m.type === 'orderRead' || m.type === 'ordersRecent') && sender.tab) send(m);   // la página puente lo anota en Kiosco Pro
+  if (m && m.type === 'ordersRecord' && sender.tab) saveRecord(m);
+  if (m && (m.type === 'orderRead' || m.type === 'ordersRecent' || m.type === 'acceptResult') && sender.tab) send(m);   // la página puente lo anota en Kiosco Pro
 });
 
 chrome.runtime.onConnect.addListener(p => {
@@ -56,7 +57,7 @@ async function onPuenteMessage(m) {
     mode = m.mode === 'real' ? 'real' : 'simulacion';
     priceMode = m.priceMode === 'real' ? 'real' : 'simulacion';
     process();
-    ensureOrdersTab();
+    ensureOrdersTab().then(() => sendAcceptMode(m.acceptMode));
   } else if (m.type === 'testApply') {
     await exclusive(() => testApply(m), (m.action === 'price' ? 'precio de ' : m.action === 'pause' ? 'pausar ' : 'activar ') + '"' + m.name + '"');
   } else if (m.type === 'fetch') {
@@ -72,6 +73,10 @@ async function onPuenteMessage(m) {
     }, 'diagnóstico de precio');
   } else if (m.type === 'ordersDiag') {
     await ordersDiag();
+  } else if (m.type === 'recordStart' || m.type === 'recordStop') {
+    await setRecording(m.type === 'recordStart');
+  } else if (m.type === 'recordCopy') {
+    await copyRecord();
   } else if (m.type === 'ordersSnapCopy') {
     await copyOrdersSnapshot();
   } else if (m.type === 'diag') {
@@ -345,3 +350,42 @@ async function hookOrdersTabs() {
   } catch (_) {}
 }
 hookOrdersTabs();
+
+// Modo de "aceptar pedidos solo" (lo elige la página puente): se le pasa a la página de pedidos
+async function sendAcceptMode(mode) {
+  const md = ['off', 'simulacion', 'real'].includes(mode) ? mode : 'off';
+  try {
+    for (const t of await chrome.tabs.query({ url: ORDERS_URL })) {
+      chrome.tabs.sendMessage(t.id, { type: 'acceptMode', mode: md }, () => { void chrome.runtime.lastError; });
+    }
+  } catch (_) {}
+}
+
+// ---------- Grabación de pantallas de la página de pedidos ----------
+let recordingOn = false;
+async function setRecording(on) {
+  recordingOn = on;
+  if (on) await chrome.storage.local.set({ record: [] });
+  try {
+    for (const t of await chrome.tabs.query({ url: ORDERS_URL })) {
+      try { await chrome.scripting.executeScript({ target: { tabId: t.id }, files: ['pedidos.js'] }); } catch (_) {}
+      chrome.tabs.sendMessage(t.id, { type: 'record', on }, () => { void chrome.runtime.lastError; });
+    }
+  } catch (_) {}
+  const s = await chrome.storage.local.get('record');
+  send({ type: 'recordState', on, count: (s.record || []).length });
+}
+async function saveRecord(m) {
+  if (!recordingOn) return;
+  const s = await chrome.storage.local.get('record');
+  const list = (s.record || []).concat({ at: Date.now(), sig: m.sig, text: m.text }).slice(-20);
+  await chrome.storage.local.set({ record: list });
+  send({ type: 'recordState', on: true, count: list.length });
+}
+async function copyRecord() {
+  const s = await chrome.storage.local.get('record');
+  const list = s.record || [];
+  if (!list.length) return status('La grabación está vacía.');
+  send({ type: 'diag', orders: true, text: 'GRABACIÓN de la página de pedidos (' + list.length + ' pantallas)\n' +
+    list.map((r, i) => '===== Pantalla ' + (i + 1) + ' · ' + new Date(r.at).toLocaleTimeString('es-AR') + ' · ' + r.sig + ' =====\n' + r.text).join('\n\n') });
+}

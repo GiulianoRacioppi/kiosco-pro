@@ -13073,8 +13073,34 @@
                     : 'text-sm text-gray-500 bg-gray-100 px-3 py-1 rounded-full';
             }
 
+            // Pedidos de PedidosYa de hoy (los trae la extensión; en rojo, como en la app de tickets)
+            let peyaHtml = '';
+            try {
+                const po = typeof window.peyaComandaOrders === 'function' ? window.peyaComandaOrders() : [];
+                peyaHtml = po.map(o => {
+                    const items = (o.items || []).map(i => (i.qty || 1) + 'x ' + i.name + ((i.extras || []).length ? ' (' + i.extras.map(e => e.name).join(', ') + ')' : '') + (i.comment ? ' — ' + i.comment : '')).join(', ');
+                    const hora = o.firstSeen ? new Date(o.firstSeen).toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' }) : '';
+                    return `
+                <div class="border-l-4 rounded-lg p-3 border-red-600 bg-red-50 ${o.cancelled ? 'opacity-60' : ''}">
+                    <div class="flex flex-wrap justify-between items-start gap-2">
+                        <div>
+                            <p class="font-bold text-red-700"><span class="bg-red-600 text-white text-xs px-2 py-0.5 rounded mr-1">PedidosYa</span>#${escapeHtml(o.shortCode || '')}${o.customer ? ' — ' + escapeHtml(o.customer) : ''}${hora ? ' · ' + hora : ''}</p>
+                            <p class="text-sm text-gray-700">${escapeHtml(items)}</p>
+                            ${o.payment ? `<p class="text-xs text-gray-500 mt-1">💳 ${escapeHtml(o.payment)}</p>` : ''}
+                            ${o.total > 0 ? `<p class="text-xs font-bold text-purple-700 mt-1">$${formatMoney(o.total)}</p>` : ''}
+                        </div>
+                        <div class="flex flex-col items-end gap-1">
+                            ${o.state ? `<span class="text-xs font-bold px-2 py-1 rounded-full bg-red-100 text-red-800">${escapeHtml(o.state)}</span>` : ''}
+                            <span class="text-xs font-bold px-2 py-1 rounded-full ${o.kp.cls}">${escapeHtml(o.kp.text)}</span>
+                        </div>
+                    </div>
+                    ${o.kp.manual ? `<div class="mt-2"><button onclick="peyaUI.prefillOrder('${String(o.key).replace(/[^A-Za-z0-9_-]/g, '')}')" class="text-xs bg-white border px-2 py-1 rounded-lg font-bold hover:bg-red-100">✍️ Cargar a mano</button></div>` : ''}
+                </div>`;
+                }).join('');
+            } catch (e) { console.warn('PedidosYa en comandas:', e); }
+
             if (pedidos.length === 0) {
-                container.innerHTML = '<p class="text-center text-gray-400 py-8">No hay pedidos cargados</p>';
+                container.innerHTML = peyaHtml || '<p class="text-center text-gray-400 py-8">No hay pedidos cargados</p>';
                 return;
             }
 
@@ -13128,6 +13154,7 @@
                     </div>
                 </div>`;
             }).join('');
+            if (peyaHtml) container.innerHTML = peyaHtml + container.innerHTML;
         }
 
         function findPedido(id) {
@@ -40050,6 +40077,7 @@ RESULTADOS:
         }
         setInterval(() => { if (currentSection === 'peya' && !editing) render(); }, 30000);
         let orderLines = [];
+        let prefillKey = null; // pedido de la extensión que se está cargando a mano
         let editing = null; // listing en el editor
 
         function emptyConfig() {
@@ -40072,6 +40100,7 @@ RESULTADOS:
                 events: Array.isArray(c.events) ? c.events : [],
                 settings: Object.assign(e.settings, c.settings || {}),
                 bridge: c.bridge && typeof c.bridge === 'object' ? c.bridge : null,
+                orders: c.orders && typeof c.orders === 'object' ? c.orders : {},
                 updatedAt: parseInt(c.updatedAt) || 0
             };
         }
@@ -40146,6 +40175,8 @@ RESULTADOS:
                     saveLocal();
                     scheduleEvaluate();
                     if (currentSection === 'peya') render();
+                    setTimeout(autoLoadOrders, 300);
+                    try { if (typeof renderPedidos === 'function') renderPedidos(); } catch (_) {}
                 }, (err) => console.error('PedidosYa: error escuchando', err));
             } catch (e) {
                 console.error('PedidosYa: no se pudo iniciar la escucha', e);
@@ -40515,7 +40546,7 @@ RESULTADOS:
             const discount = parseFloat(document.getElementById('peya-order-discount').value) || 0;
             const lines = orderLines.filter(l => l.listingId && (parseFloat(l.qty) || 0) > 0)
                 .map(l => ({ listingId: l.listingId, qty: parseFloat(l.qty), price: parseFloat(l.price) || 0, options: (l.options || []).slice() }));
-            return { number, customer, discount, lines };
+            return { number, customer, discount, lines, peyaExtra: prefillKey ? { orderKey: prefillKey } : null };
         }
 
         async function submitOrder() {
@@ -40533,12 +40564,25 @@ RESULTADOS:
             const unlinked = f.lines.filter(ln => !(cfg.listings[ln.listingId] || {}).linked);
             if (unlinked.length) { showNotification('Hay publicaciones sin enlazar en el pedido', 'error'); return; }
 
+            const r = await registerOrderSale(f, { confirmShort: msg => { playAlarm(); return showConfirmModal('🚨 STOCK INSUFICIENTE para el pedido ' + f.number + ':\n\n' + msg + '\n\n¿Cargarlo igual? Se descuenta lo que hay (queda en 0) y el faltante queda anotado en el pedido.'); } });
+            if (!r.ok) { if (r.error) showNotification('❌ ' + r.error, 'error', 10000); return; }
+            if (f.peyaExtra && f.peyaExtra.orderKey) cloudUpdate({ ['orders.' + f.peyaExtra.orderKey + '.status']: 'cargado', ['orders.' + f.peyaExtra.orderKey + '.saleId']: r.sale.id, ['orders.' + f.peyaExtra.orderKey + '.loadedAt']: Date.now() });
+            orderLines = [];
+            prefillKey = null;
+            Object.assign(orderForm, { number: '', customer: '', discount: '', discountTouched: false });
+            showNotification('✅ Pedido ' + f.number + ' cargado' + (r.missingCost.length ? ' (⚠️ hay artículos sin costo cargado: la ganancia no es exacta)' : ''), r.missingCost.length ? 'warning' : 'success', 7000);
+            render();
+        }
+
+        // Registra la venta del pedido (como un carrito): descuenta stock y la guarda con channel 'pedidosya'.
+        // opts.confirmShort(msg): si falta stock, pregunta (a mano). Sin ella (automático) se carga igual.
+        async function registerOrderSale(f, opts) {
+            opts = opts || {};
             const needs = peyaOrderNeeds(f.lines, cfg.listings, expand);
             const shorts = peyaShortfalls(needs, stockOf);
             if (shorts.length) {
                 const msg = shorts.map(s => '• ' + productName(s.productId) + ': FALTAN ' + fmtQty(s.missing) + ' (hay ' + fmtQty(s.have) + ', el pedido usa ' + fmtQty(s.need) + ')').join('\n');
-                playAlarm();
-                if (!(await showConfirmModal('🚨 STOCK INSUFICIENTE para el pedido ' + f.number + ':\n\n' + msg + '\n\n¿Cargarlo igual? Se descuenta lo que hay (queda en 0) y el faltante queda anotado en el pedido.'))) return;
+                if (opts.confirmShort && !(await opts.confirmShort(msg))) return { ok: false };
             }
             const missingCost = Object.keys(needs).filter(id => !(costOf(id) > 0));
 
@@ -40601,7 +40645,8 @@ RESULTADOS:
                     commissionPct: peyaCommissionPct(date, cfg.settings.commissions),
                     listings: listingsInfo,
                     shortfalls: shorts,
-                    missingCost
+                    missingCost,
+                    ...(f.peyaExtra || {})
                 }
             };
             const { snapshot, saleWhiteTotal, saleBlackTotal, itemBreakdown } = deductStockWithSnapshot(items, sale.id, 'sale');
@@ -40614,8 +40659,7 @@ RESULTADOS:
             }
             if (errs.length) {
                 rollbackStockFromSnapshot(snapshot, sale.id);
-                showNotification('❌ Error al descontar stock. Pedido NO cargado:\n' + errs.join('\n'), 'error', 10000);
-                return;
+                return { ok: false, error: 'Error al descontar stock. Pedido NO cargado:\n' + errs.join('\n') };
             }
             sale.peya.deductions = items.map(i => ({ productId: i.productId, name: i.name, units: i.quantity, ordered: i.orderedQuantity,
                 before: before[i.productId], after: stockOf(i.productId) }));
@@ -40630,11 +40674,132 @@ RESULTADOS:
             appState.sales.push(sale);
             saveToLocalStorage();
             try { renderAll(); } catch (_) {}
-            orderLines = [];
-            Object.assign(orderForm, { number: '', customer: '', discount: '', discountTouched: false });
-            showNotification('✅ Pedido ' + f.number + ' cargado' + (missingCost.length ? ' (⚠️ hay artículos sin costo cargado: la ganancia no es exacta)' : ''), missingCost.length ? 'warning' : 'success', 7000);
-            render();
+            return { ok: true, sale, shorts, missingCost };
         }
+
+        // ==================== PEDIDOS QUE TRAE LA EXTENSIÓN ====================
+        // La página puente anota en orders.<clave> lo que lee de la página de pedidos de PedidosYa.
+        // La compu principal, cuando el pedido está ACEPTADO, lo registra solo como venta (descuenta stock).
+        // Si no reconoce algún producto, lo deja "por confirmar" con el motivo y avisa.
+        const normName = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+        function orderAccepted(o) { return !!o && !o.cancelled && (o.kind === 'aceptado' || !!o.acceptedAt || /acept|listo|entreg|camino|preparaci/i.test(o.state || '')); }
+        function matchOrder(o) {
+            const all = Object.values(cfg.listings).filter(l => !l.missing);
+            const lines = [], problems = [];
+            for (const it of (o.items || [])) {
+                const qty = parseFloat(it.qty) || 0;
+                const extrasMoney = (it.extras || []).reduce((t, e) => t + (parseFloat(e.price) || 0), 0);
+                const lineMoney = it.total != null ? (parseFloat(it.total) || 0) + extrasMoney : (parseFloat(it.unit) || 0) * qty + extrasMoney;
+                const unit = qty > 0 ? lineMoney / qty : 0;
+                let c = all.filter(l => normName(l.name) === normName(it.name));
+                if (c.length > 1) {
+                    const best = Math.min(...c.map(l => Math.abs((parseFloat(l.price) || 0) - unit)));
+                    c = c.filter(l => Math.abs((parseFloat(l.price) || 0) - unit) === best);
+                }
+                if (!c.length) { problems.push('"' + it.name + '" no está entre tus publicaciones'); continue; }
+                if (c.length > 1) { problems.push('"' + it.name + '" está en varias categorías (' + c.map(l => l.category).join(', ') + ')'); continue; }
+                const l = c[0];
+                if (!l.linked) { problems.push('"' + l.name + '" no está enlazada a artículos'); continue; }
+                const options = [];
+                for (const ex of (it.extras || [])) {
+                    const op = (l.options || []).find(x => normName(x.name) === normName(ex.name));
+                    if (op) options.push(op.id);
+                    else if ((parseFloat(ex.price) || 0) > 0) problems.push('el agregado "' + ex.name + '" de "' + l.name + '" no está cargado en la publicación');
+                }
+                if (qty > 0) lines.push({ listingId: l.id, qty, price: Math.round(unit * 100) / 100, options });
+            }
+            if (!lines.length && !problems.length) problems.push('no tiene productos');
+            return { lines, problems };
+        }
+        const loadingOrders = new Set();
+        async function autoLoadOrders() {
+            if (!isMasterDevice()) return;
+            for (const o of Object.values(cfg.orders || {})) {
+                if (!o || !o.key) continue;
+                if (o.cancelled && o.status === 'cargado' && !o.cancelNotified) {
+                    playAlarm();
+                    showNotification('🛵 PedidosYa CANCELÓ el pedido #' + (o.shortCode || '') + ' que ya estaba cargado como venta: anulalo en PedidosYa › Cargar pedido (así vuelve el stock).', 'error', 20000);
+                    cloudUpdate({ ['orders.' + o.key + '.cancelNotified']: true });
+                    continue;
+                }
+                if (o.status !== 'por confirmar' || o.test || !orderAccepted(o)) continue;
+                if (Date.now() - (parseInt(o.firstSeen) || 0) > 12 * 3600000) continue;   // pedidos viejos: no
+                if (loadingOrders.has(o.key)) continue;
+                if (peyaSales().some(s => s.peya && s.peya.orderKey === o.key)) {
+                    o.status = 'cargado';
+                    cloudUpdate({ ['orders.' + o.key + '.status']: 'cargado' });
+                    continue;
+                }
+                const m = matchOrder(o);
+                if (m.problems.length) {
+                    const err = m.problems.join(' · ');
+                    if (o.loadError !== err) {
+                        o.loadError = err;
+                        cloudUpdate({ ['orders.' + o.key + '.loadError']: err });
+                        playAlarm();
+                        showNotification('🛵 Pedido PedidosYa #' + (o.shortCode || '') + ' NO se cargó solo: ' + err + '. Tocá "Cargar a mano" en la lista de pedidos.', 'error', 15000);
+                        addEvent({ type: 'pedido', name: '#' + (o.shortCode || ''), category: '', by: 'auto', result: 'error', detail: 'No se cargó solo: ' + err });
+                    }
+                    continue;
+                }
+                loadingOrders.add(o.key);
+                try {
+                    const sum = m.lines.reduce((t, ln) => t + ln.price * ln.qty, 0);
+                    const total = parseFloat(o.total) || 0;
+                    const discount = total > 0 && total < sum - 0.5 ? Math.round((sum - total) * 100) / 100 : 0;
+                    const number = String(o.shortCode || o.externalId || o.key) + (o.externalId ? ' (' + o.externalId + ')' : '');
+                    const r = await registerOrderSale({ number, customer: o.customer || '', discount, lines: m.lines,
+                        peyaExtra: { orderKey: o.key, externalId: o.externalId || null, auto: true } }, {});
+                    if (!r.ok) {
+                        o.loadError = r.error || 'no se pudo cargar';
+                        cloudUpdate({ ['orders.' + o.key + '.loadError']: o.loadError });
+                        playAlarm();
+                        showNotification('🛵 Pedido PedidosYa #' + (o.shortCode || '') + ' NO cargado: ' + o.loadError, 'error', 15000);
+                        continue;
+                    }
+                    o.status = 'cargado';
+                    await cloudUpdate({ ['orders.' + o.key + '.status']: 'cargado', ['orders.' + o.key + '.saleId']: r.sale.id,
+                        ['orders.' + o.key + '.loadedAt']: Date.now(), ['orders.' + o.key + '.loadError']: null });
+                    addEvent({ type: 'pedido', name: '#' + (o.shortCode || '') + ' ' + (o.customer || ''), category: '', by: 'auto', result: 'cargado',
+                        detail: 'Venta ' + r.sale.id + ' $' + formatMoney(r.sale.total) + (r.shorts.length ? ' · faltó stock' : '') });
+                    const faltas = r.shorts.map(x => productName(x.productId) + ' (faltan ' + fmtQty(x.missing) + ')').join(', ');
+                    if (r.shorts.length) playAlarm();
+                    showNotification('🛵 Pedido PedidosYa #' + (o.shortCode || '') + ' cargado: venta y stock' + (faltas ? '. ⚠️ No alcanzó el stock de ' + faltas : ''), faltas ? 'warning' : 'success', 9000);
+                } finally { loadingOrders.delete(o.key); }
+            }
+            try { if (typeof renderPedidos === 'function') renderPedidos(); } catch (_) {}
+        }
+        // Precarga el formulario "Cargar pedido" con lo que se pudo reconocer
+        function prefillOrder(key) {
+            const o = (cfg.orders || {})[key];
+            if (!o) return;
+            const m = matchOrder(o);
+            orderLines = m.lines.map(l => ({ listingId: l.listingId, qty: l.qty, price: l.price, options: l.options.slice() }));
+            prefillKey = key;
+            Object.assign(orderForm, { number: String(o.shortCode || '') + (o.externalId ? ' (' + o.externalId + ')' : ''), customer: o.customer || '', discount: '', discountTouched: false });
+            tab = 'pedido';
+            try { showSection('peya'); } catch (_) {}
+            render();
+            if (m.problems.length) showNotification('Revisá: ' + m.problems.join(' · '), 'warning', 12000);
+        }
+        // Para la lista de comandas: pedidos de PedidosYa de hoy, con su estado en Kiosco Pro
+        function comandaOrders() {
+            const today = todayISO();
+            return Object.values(cfg.orders || {}).filter(o => o && o.items && o.items.length && formatDateISO(new Date(parseInt(o.firstSeen) || 0)) === today)
+                .sort((x, y) => (y.firstSeen || 0) - (x.firstSeen || 0)).slice(0, 20)
+                .map(o => {
+                    let kp;
+                    if (o.cancelled) kp = { text: o.status === 'cargado' ? '🚫 CANCELADO: anulá la venta' : '🚫 Cancelado', cls: 'bg-gray-800 text-white' };
+                    else if (o.test) kp = { text: 'Pedido de prueba (no se carga)', cls: 'bg-gray-200 text-gray-700' };
+                    else if (o.status === 'cargado') kp = { text: '✔ Venta y stock cargados', cls: 'bg-green-200 text-green-800' };
+                    else if (o.loadError) kp = { text: '⚠️ No se cargó: ' + o.loadError, cls: 'bg-yellow-200 text-yellow-900', manual: true };
+                    else if (orderAccepted(o)) kp = { text: isMasterDevice() ? 'Cargando…' : 'Lo carga la compu principal', cls: 'bg-blue-100 text-blue-800' };
+                    else kp = { text: 'Esperando que se acepte', cls: 'bg-orange-100 text-orange-800' };
+                    return Object.assign({}, o, { kp });
+                });
+        }
+        window.peyaComandaOrders = comandaOrders;
+        window.peyaAutoLoadOrders = autoLoadOrders;
 
         async function voidOrder(saleId) {
             const sale = (appState.sales || []).find(s => s.id === saleId && s.channel === 'pedidosya');
@@ -41166,6 +41331,7 @@ RESULTADOS:
 
         window.peyaUI = {
             tab(k) { tab = k; render(); },
+            prefillOrder,
             setAuto, setMode, toggle: toggleListing, cancelPending,
             edit: openEditor, closeEditor, saveEditor,
             addManual, submitOrder, voidOrder, orderLine, orderForm: setOrderForm,

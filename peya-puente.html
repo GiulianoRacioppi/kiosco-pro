@@ -63,6 +63,7 @@
       <span class="muted">Solo toca "Aceptar" en la ventana del pedido nuevo (nunca Rechazar ni Listo para la entrega). Si algo no cierra, no lo acepta y suena.</span></p>
     <p class="muted">La extensión solo LEE la página de pedidos (nunca acepta, rechaza ni marca listo). Cada pedido que abrís ahí se anota solo acá y en Kiosco Pro.</p>
     <p style="margin:8px 0"><button class="ghost" id="rec-btn" onclick="toggleRecord()">⏺ Grabar pantallas de pedidos</button>
+      <button class="primary" onclick="sendRecording()">Enviar grabación a Claude</button>
       <button class="ghost" onclick="copyRecording()">Copiar grabación</button> <span id="rec-state" class="muted"></span></p>
     <div id="orders-list"></div>
   </section>
@@ -208,6 +209,7 @@ window.addEventListener('message', async ev => {
   else if (m.type === 'orderRead') await onOrderRead(m.order);
   else if (m.type === 'ordersRecent') await onOrdersRecent(m.rows);
   else if (m.type === 'acceptResult') await onAcceptResult(m);
+  else if (m.type === 'recordData') await onRecordData(m.list || []);
   else if (m.type === 'recordState') { recOn = m.on; $('rec-btn').textContent = m.on ? '⏹ Terminar grabación' : '⏺ Grabar pantallas de pedidos'; $('rec-state').textContent = (m.on ? 'Grabando… ' : 'Grabación: ') + m.count + ' pantalla(s)'; }
   else if (m.type === 'ordersSnapshot') { $('action-msg').textContent = 'Entró un pedido (' + m.reason + '): guardé cómo se ve la página.'; }
 });
@@ -525,6 +527,23 @@ function renderOrders() {
 }
 setInterval(renderOrdersState, 30000);
 let recOn = false;
+// La grabación se guarda en kioscos/peyaDebug (documento aparte, solo para que Claude la lea).
+// Si es muy grande se sacan las pantallas más viejas (Firebase acepta hasta ~1 MB por documento).
+window.sendRecording = () => {
+  if (Date.now() - extAlive > 60000) { $('action-msg').textContent = '✖ La extensión no está conectada.'; return; }
+  $('action-msg').textContent = 'Enviando grabación…';
+  toExt({ type: 'recordSend' });
+};
+async function onRecordData(list) {
+  if (!list.length) { $('action-msg').textContent = 'La grabación está vacía: tocá Grabar, hacé la prueba y después Enviar.'; return; }
+  let screens = list.map(r => ({ at: r.at, sig: r.sig, text: r.text }));
+  while (screens.length > 1 && JSON.stringify(screens).length > 900000) screens.shift();
+  screens = screens.map(s => ({ ...s, text: s.text.length > 120000 ? s.text.slice(0, 120000) + '\n[…recortado]' : s.text }));
+  try {
+    await setDoc(doc(db, 'kioscos', 'peyaDebug'), { at: Date.now(), count: screens.length, screens });
+    $('action-msg').textContent = '✔ Grabación enviada (' + screens.length + ' pantallas' + (screens.length < list.length ? ', saqué las ' + (list.length - screens.length) + ' más viejas' : '') + '). Avisale a Claude que la lea.';
+  } catch (e) { $('action-msg').textContent = '✖ No se pudo enviar: ' + (e.code || e.message); }
+}
 window.copyRecording = () => { $('action-msg').textContent = 'Copiando grabación…'; toExt({ type: 'recordCopy' }); };
 window.toggleRecord = () => {
   if (Date.now() - extAlive > 60000) { $('action-msg').textContent = '✖ La extensión no está conectada.'; return; }

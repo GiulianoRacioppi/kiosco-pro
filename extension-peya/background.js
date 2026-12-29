@@ -77,6 +77,9 @@ async function onPuenteMessage(m) {
     await setRecording(m.type === 'recordStart');
   } else if (m.type === 'recordCopy') {
     await copyRecord();
+  } else if (m.type === 'recordSend') {
+    const s = await chrome.storage.local.get('record');
+    send({ type: 'recordData', list: s.record || [] });
   } else if (m.type === 'ordersSnapCopy') {
     await copyOrdersSnapshot();
   } else if (m.type === 'diag') {
@@ -365,7 +368,7 @@ async function sendAcceptMode(mode) {
 let recordingOn = false;
 async function setRecording(on) {
   recordingOn = on;
-  if (on) await chrome.storage.local.set({ record: [] });
+  if (on) await chrome.storage.local.set({ record: [], recordLast: '' });
   try {
     for (const t of await chrome.tabs.query({ url: ORDERS_URL })) {
       try { await chrome.scripting.executeScript({ target: { tabId: t.id }, files: ['pedidos.js'] }); } catch (_) {}
@@ -375,11 +378,33 @@ async function setRecording(on) {
   const s = await chrome.storage.local.get('record');
   send({ type: 'recordState', on, count: (s.record || []).length });
 }
+// Solo lo distinto: la 1.ª pantalla entera; las siguientes, los bloques de renglones nuevos (con el
+// renglón de arriba como referencia) y cuántos renglones desaparecieron.
+function screenDiff(prev, cur) {
+  const p = prev.split('\n'), c = cur.split('\n');
+  const left = new Map();
+  p.forEach(l => left.set(l, (left.get(l) || 0) + 1));
+  const isNew = c.map(l => { const n = left.get(l) || 0; if (n > 0) { left.set(l, n - 1); return false; } return true; });
+  const out = [];
+  for (let i = 0; i < c.length; i++) {
+    if (!isNew[i]) continue;
+    if (i > 0 && !isNew[i - 1]) out.push('  ' + c[i - 1]);           // referencia (ya estaba)
+    out.push('+ ' + c[i]);
+  }
+  const gone = [];
+  left.forEach((n, l) => { for (let k = 0; k < n; k++) gone.push(l); });
+  if (gone.length) out.push('- (' + gone.length + ' renglones que ya no están; ej.: ' + gone.slice(0, 5).map(x => x.trim()).join(' / ') + ')');
+  return out.length ? out.join('\n') : '(sin cambios en la estructura)';
+}
 async function saveRecord(m) {
   if (!recordingOn) return;
-  const s = await chrome.storage.local.get('record');
-  const list = (s.record || []).concat({ at: Date.now(), sig: m.sig, text: m.text }).slice(-20);
-  await chrome.storage.local.set({ record: list });
+  const s = await chrome.storage.local.get(['record', 'recordLast']);
+  const prev = s.recordLast || '';
+  const body = m.text.split('--- Estructura (resumida) ---');
+  const struct = body.length > 1 ? body[1] : m.text;
+  const text = prev ? (body[0] + 'CAMBIOS respecto de la pantalla anterior:\n' + screenDiff(prev, struct)) : m.text;
+  const list = (s.record || []).concat({ at: Date.now(), sig: m.sig, text }).slice(-30);
+  await chrome.storage.local.set({ record: list, recordLast: struct });
   send({ type: 'recordState', on: true, count: list.length });
 }
 async function copyRecord() {

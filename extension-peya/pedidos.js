@@ -75,7 +75,7 @@
     const tiles = Array.from(document.querySelectorAll('#new-orders wk-order-new-tile')).map(t => ({
       code: clean((t.querySelector('.order-id') || {}).textContent || ''), items: clean((t.querySelector('.items-count') || {}).textContent || ''),
       minutes: parseInt(clean((t.querySelector('wk-ui-display-remaining-time') || {}).textContent || ''), 10) || null }));
-    return { onOrders: /^\/orders/.test(location.pathname), newCount: countIn('#new-orders'), accepted: countIn('#accepted-orders'),
+    return { onOrders: !!document.querySelector('#order-swimlanes, #new-orders') || /^\/(orders)?\/?$/.test(location.pathname), newCount: countIn('#new-orders'), accepted: countIn('#accepted-orders'),
       lost: isNaN(lost) ? null : lost, closed, tiles,
       acceptedTiles: Array.from(document.querySelectorAll('#accepted-orders wk-order-active-tile')).map(t => ({
         code: clean((t.querySelector('.short-code') || {}).textContent || ''), id: clean((t.querySelector('.order-id') || {}).textContent || ''),

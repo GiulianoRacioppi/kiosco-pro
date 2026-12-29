@@ -42,6 +42,7 @@ chrome.runtime.onConnect.addListener(p => {
   // Al conectarse la página puente: mandarle el último estado de la página de pedidos y engancharla si hace falta
   if (ordersState) { try { p.postMessage(Object.assign({}, ordersState, { type: 'orders' })); } catch (_) {} }
   hookOrdersTabs();
+  ensureOrdersTab();
   p.onDisconnect.addListener(() => { if (puente === p) puente = null; });
 });
 
@@ -55,6 +56,7 @@ async function onPuenteMessage(m) {
     mode = m.mode === 'real' ? 'real' : 'simulacion';
     priceMode = m.priceMode === 'real' ? 'real' : 'simulacion';
     process();
+    ensureOrdersTab();
   } else if (m.type === 'testApply') {
     await exclusive(() => testApply(m), (m.action === 'price' ? 'precio de ' : m.action === 'pause' ? 'pausar ' : 'activar ') + '"' + m.name + '"');
   } else if (m.type === 'fetch') {
@@ -294,6 +296,22 @@ const ORDERS_URL = 'https://web-ar.us.restaurant-partners.com/*';
 async function ordersTab() {
   const tabs = await chrome.tabs.query({ url: ORDERS_URL });
   return tabs.find(t => /\/orders/.test(t.url || '')) || tabs[0] || null;
+}
+// Busca la página de pedidos (web-ar.us.restaurant-partners.com). Si no hay ninguna pestaña de ese
+// sitio, la abre sola en segundo plano en "Resumen del pedido". Si hay una, la deja como está.
+const ORDERS_HOME = 'https://web-ar.us.restaurant-partners.com/orders';
+let lastOrdersOpen = 0;
+async function ensureOrdersTab() {
+  try {
+    const t = await ordersTab();
+    if (t) { try { await chrome.tabs.update(t.id, { autoDiscardable: false }); } catch (_) {} return t; }
+    if (Date.now() - lastOrdersOpen < 5 * 60000) return null;   // no abrir pestañas en cadena (ej. si pide iniciar sesión)
+    lastOrdersOpen = Date.now();
+    const nt = await chrome.tabs.create({ url: ORDERS_HOME, active: false });
+    try { await chrome.tabs.update(nt.id, { autoDiscardable: false }); } catch (_) {}
+    status('Abrí la página de pedidos de PedidosYa en otra pestaña (Resumen del pedido).');
+    return nt;
+  } catch (_) { return null; }
 }
 async function ordersDiag() {
   const tab = await ordersTab();

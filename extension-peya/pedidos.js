@@ -324,6 +324,52 @@
   setInterval(check, 5000);
   setInterval(() => { autoAccept().then(() => autoReadAccepted()).catch(() => {}); }, 4000);
 
+  // ---------- Vigilancia: algo que la extensión no conoce ----------
+  // No toca nada: avisa (sonido en la página puente y en Kiosco Pro) y guarda cómo se ve la página.
+  const KNOWN_DIALOGS = /^(wk-self-service-tutorial-splash-screen|wk-wait-test-order-fullscreen-modal|wk-order-new-modal-carousel|wk-order-new-modal|wk-order-custom-modal|wk-order-dispatch-early|wk-order-active-modal|wk-order-recent-modal)$/;
+  const KNOWN_BTN = /^(#\s?\d.*|listo para la entrega.*|aceptar.*|rechazar|cancelar|confirmar|cerrar|siguiente|anterior|saltar|omitir|entendido|listo|ok|volver|continuar|empezar|comenzar|finalizar|terminar|ver todo|ayuda en linea|enviar orden de prueba)$/;
+  const normT = s => clean(s).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  const reported = new Set();
+  const newSince = {};
+  function report(sig, what, level) {
+    if (reported.has(sig)) return;
+    reported.add(sig);
+    setTimeout(() => send({ type: 'uiUnknown', sig, what, level: level || 'aviso', page: location.pathname, text: diag(true) }), 800);
+  }
+  function watchUnknown() {
+    // Sesión cerrada
+    if (/login|signin|auth/i.test(location.pathname) || (!document.querySelector('#webkick') && Array.from(document.querySelectorAll('input[type=password]')).some(visible))) {
+      report('logout', 'Se cerró la sesión en la página de pedidos de PedidosYa: entrá de nuevo (si no, no llegan los pedidos).', 'grave');
+      return;
+    }
+    // Ventanas que no conoce
+    for (const dlg of Array.from(document.querySelectorAll('mat-dialog-container')).filter(visible)) {
+      const comp = Array.from(dlg.querySelectorAll('*')).find(el => /^wk-/i.test(el.tagName));
+      const tag = comp ? comp.tagName.toLowerCase() : '(sin nombre)';
+      if (!KNOWN_DIALOGS.test(tag)) report('dlg:' + tag, 'Apareció una ventana nueva en la página de pedidos de PedidosYa (' + tag + ': "' + clean(dlg.innerText).slice(0, 80) + '"). No toqué nada: mirala vos.');
+    }
+    // Botones que no conoce (en los pedidos, ventanas y tutorial; no en el menú)
+    for (const b of Array.from(document.querySelectorAll('#order-swimlanes button, mat-dialog-container button, .shepherd-element button')).filter(visible)) {
+      const t = normT(b.innerText);
+      if (t && !KNOWN_BTN.test(t)) report('btn:' + t.replace(/\d+/g, '#').slice(0, 60), 'Hay un botón nuevo en la página de pedidos de PedidosYa: "' + clean(b.innerText).slice(0, 60) + '". No lo toqué.');
+    }
+    // Mensajes de PedidosYa (los cartelitos de abajo)
+    for (const sb of Array.from(document.querySelectorAll('snack-bar-container, mat-snack-bar-container, simple-snack-bar')).filter(visible)) {
+      const t = clean(sb.innerText).slice(0, 120);
+      if (t) report('msg:' + normT(t).replace(/\d+/g, '#').slice(0, 60), 'Mensaje de PedidosYa en la página de pedidos: "' + t + '".');
+    }
+    // Pedido nuevo que lleva más de un minuto sin aceptarse (con "aceptar solo" prendido)
+    const now = Date.now(), codes = new Set();
+    for (const t of document.querySelectorAll('#new-orders wk-order-new-tile')) {
+      const c = tileCode(t) || '?';
+      codes.add(c);
+      newSince[c] = newSince[c] || now;
+      if (acceptMode === 'real' && now - newSince[c] > 75000) report('pend:' + c + ':' + newSince[c], 'El pedido nuevo ' + c + ' lleva más de un minuto sin aceptarse: aceptalo vos en la página de pedidos.', 'grave');
+    }
+    Object.keys(newSince).forEach(c => { if (!codes.has(c)) delete newSince[c]; });
+  }
+  setInterval(() => { try { watchUnknown(); } catch (_) {} }, 3000);
+
   // ---------- Grabación: una foto de la estructura cada vez que cambia la pantalla ----------
   let recording = false, lastSig = '';
   function screenSig() {

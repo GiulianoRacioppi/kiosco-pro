@@ -40109,6 +40109,7 @@ RESULTADOS:
                 settings: Object.assign(e.settings, c.settings || {}),
                 bridge: c.bridge && typeof c.bridge === 'object' ? c.bridge : null,
                 orders: c.orders && typeof c.orders === 'object' ? c.orders : {},
+                uiAlert: c.uiAlert && typeof c.uiAlert === 'object' ? c.uiAlert : null,
                 updatedAt: parseInt(c.updatedAt) || 0
             };
         }
@@ -40184,6 +40185,7 @@ RESULTADOS:
                     scheduleEvaluate();
                     if (currentSection === 'peya') render();
                     setTimeout(autoLoadOrders, 300);
+                    checkUiAlert();
                     try { if (typeof renderPedidos === 'function') renderPedidos(); } catch (_) {}
                 }, (err) => console.error('PedidosYa: error escuchando', err));
             } catch (e) {
@@ -40811,6 +40813,28 @@ RESULTADOS:
                 });
         }
         window.peyaComandaOrders = comandaOrders;
+        // Aviso de la extensión: vio algo que no conoce en la página de pedidos (o se cerró la sesión)
+        const UI_SEEN = 'kioscopro-peya-ui-seen';
+        function uiAlertOpen() {
+            const a = cfg.uiAlert;
+            let seen = 0; try { seen = parseInt(localStorage.getItem(UI_SEEN)) || 0; } catch (_) {}
+            return a && a.at > seen && Date.now() - a.at < 24 * 3600000 ? a : null;
+        }
+        let uiAlertShown = 0;
+        function checkUiAlert() {
+            const a = uiAlertOpen();
+            if (!a || a.at === uiAlertShown) return;
+            uiAlertShown = a.at;
+            if (Date.now() - a.at < 30 * 60000) {
+                playAlarm();
+                showNotification('🛵 PedidosYa: ' + a.what, 'error', 20000);
+            }
+            if (currentSection === 'peya') render();
+        }
+        function dismissUiAlert() {
+            try { localStorage.setItem(UI_SEEN, String((cfg.uiAlert && cfg.uiAlert.at) || Date.now())); } catch (_) {}
+            render();
+        }
         // "Marcar como listo": lo anota y la extensión toca "Listo para la entrega" en PedidosYa
         function markOrderReady(key) {
             const o = (cfg.orders || {})[key];
@@ -40915,6 +40939,10 @@ RESULTADOS:
                     ${isMasterDevice() ? '' : '<span class="text-xs text-orange-600">Este dispositivo no es el principal: puede mirar y pausar a mano, pero los pedidos y las pausas automáticas los maneja la principal.</span>'}
                     <span class="ml-auto text-xs text-gray-400">${peyaQueue().length} cambio(s) en cola</span>
                 </div>
+                ${uiAlertOpen() ? `<div class="bg-red-50 border-2 border-red-400 rounded-2xl p-3 flex flex-wrap items-center gap-3">
+                    <span class="font-bold text-red-700">🚨 Aviso de la extensión (${new Date(cfg.uiAlert.at).toLocaleString('es-AR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}):</span>
+                    <span class="text-sm text-red-800">${esc(cfg.uiAlert.what)}</span>
+                    <button onclick="peyaUI.dismissUiAlert()" class="ml-auto text-xs bg-white border px-2 py-1 rounded-lg font-bold">Ya lo vi</button></div>` : ''}
                 <div class="flex gap-2 flex-wrap">
                     ${tabs.map(([k, t]) => `<button onclick="peyaUI.tab('${k}')" class="px-4 py-2 rounded-full text-sm font-semibold ${tab === k ? 'bg-[#fa0050] text-white' : 'bg-white text-gray-700 shadow-sm'}">${t}</button>`).join('')}
                 </div>
@@ -41361,7 +41389,7 @@ RESULTADOS:
 
         window.peyaUI = {
             tab(k) { tab = k; render(); },
-            prefillOrder, markOrderReady, reprintOrder,
+            prefillOrder, markOrderReady, reprintOrder, dismissUiAlert,
             setAuto, setMode, toggle: toggleListing, cancelPending,
             edit: openEditor, closeEditor, saveEditor,
             addManual, submitOrder, voidOrder, orderLine, orderForm: setOrderForm,

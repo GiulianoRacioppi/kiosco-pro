@@ -211,6 +211,7 @@ window.addEventListener('message', async ev => {
   else if (m.type === 'ordersRecent') await onOrdersRecent(m.rows);
   else if (m.type === 'acceptResult') await onAcceptResult(m);
   else if (m.type === 'readyResult') await onReadyResult(m);
+  else if (m.type === 'uiUnknown') await onUiUnknown(m);
   else if (m.type === 'recordData') await onRecordData(m.list || []);
   else if (m.type === 'recordState') { clearTimeout(recWait); recOn = m.on; $('rec-btn').textContent = m.on ? '⏹ Terminar grabación' : '⏺ Grabar pantallas de pedidos'; $('rec-state').textContent = (m.on ? 'Grabando… ' : 'Grabación: ') + m.count + ' pantalla(s)'; }
   else if (m.type === 'ordersSnapshot') { $('action-msg').textContent = 'Entró un pedido (' + m.reason + '): guardé cómo se ve la página.'; }
@@ -579,6 +580,20 @@ function sendReadyRequests() {
   }
 }
 setInterval(sendReadyRequests, 10000);
+// La extensión vio algo que no conoce: aviso acá y en Kiosco Pro, y la foto de la página queda para Claude
+async function onUiUnknown(m) {
+  showAlert(m.what);
+  const at = Date.now();
+  await update({ uiAlert: { at, what: m.what, level: m.level || 'aviso' } });
+  await addEvent({ type: 'aviso', name: '', category: '', by: 'auto', result: m.level || 'aviso', detail: m.what });
+  // Cada foto en su propio documento (kioscos/peyaUnknown_<hora>, no se pisan ni llenan uno solo);
+  // en kioscos/peyaUnknown queda el índice para encontrarlas.
+  try {
+    const id = 'peyaUnknown_' + at;
+    await setDoc(doc(db, 'kioscos', id), { at, what: m.what, sig: m.sig, page: m.page || '', text: String(m.text || '').slice(0, 300000) });
+    await setDoc(doc(db, 'kioscos', 'peyaUnknown'), { list: arrayUnion({ id, at, what: m.what }) }, { merge: true });
+  } catch (e) { console.warn('No pude guardar la foto del aviso', e); }
+}
 async function onReadyResult(m) {
   const o = (cfg.orders || {})[m.key] || {};
   if (m.ok) {

@@ -33,6 +33,7 @@ chrome.runtime.onMessage.addListener((m, sender) => {
   if (m && m.type === 'ordersState' && sender.tab) { ordersState = Object.assign({ at: Date.now() }, m); send(Object.assign({}, m, { type: 'orders' })); }
   if (m && m.type === 'ordersSnapshot' && sender.tab) saveOrdersSnapshot(m);
   if (m && m.type === 'ordersRecord' && sender.tab) saveRecord(m);
+  if (m && m.type === 'uiUnknown' && sender.tab) reportUnknown(m);
   if (m && (m.type === 'orderRead' || m.type === 'ordersRecent' || m.type === 'acceptResult') && sender.tab) send(m);   // la página puente lo anota en Kiosco Pro
 });
 
@@ -308,6 +309,17 @@ async function applyOne(m) {
 
 // ---------- Pedidos (web-ar.us.restaurant-partners.com) — por ahora SOLO diagnóstico ----------
 const ORDERS_URL = 'https://web-ar.us.restaurant-partners.com/*';
+// Algo desconocido en la página de pedidos: se avisa una vez cada 6 h por cosa (si la página puente está abierta)
+async function reportUnknown(m) {
+  if (!puente) return;
+  const s = await chrome.storage.local.get('uiSeen');
+  const seen = s.uiSeen || {};
+  if (seen[m.sig] && Date.now() - seen[m.sig] < 6 * 3600000) return;
+  seen[m.sig] = Date.now();
+  const keep = Object.entries(seen).sort((a, b) => b[1] - a[1]).slice(0, 200);
+  await chrome.storage.local.set({ uiSeen: Object.fromEntries(keep) });
+  send(m);
+}
 let readyChain = Promise.resolve();   // de a un "listo" por vez
 async function ordersTab() {
   const tabs = await chrome.tabs.query({ url: ORDERS_URL });

@@ -3,7 +3,11 @@
 // para después programar la lectura de pedidos. No hace clic en nada (nunca "Aceptar",
 // "Rechazar" ni ningún otro botón), no llama a servidores y no lee cookies.
 (() => {
-  if (window.__peyaPedidos) return;   // ya estaba cargado
+  // Si ya hay uno de ESTA versión, no se carga dos veces. Si es de una versión vieja (extensión
+  // actualizada con la pestaña abierta), el viejo quedó desconectado y se carga el nuevo.
+  let VER = '?';
+  try { VER = chrome.runtime.getManifest().version; } catch (_) {}
+  if (window.__peyaPedidos && window.__peyaPedidos.v === VER) return;
   const clean = s => String(s == null ? '' : s).normalize('NFC').replace(/\s+/g, ' ').trim();
   function visible(el) {
     if (!el || !(el instanceof Element)) return false;
@@ -189,11 +193,13 @@
   new MutationObserver(() => { clearTimeout(check.t); check.t = setTimeout(check, 400); })
     .observe(document.documentElement, { subtree: true, childList: true, characterData: true });
   setInterval(check, 5000);
+  // Latido: el estado se manda cada 30 s aunque no cambie (así la página puente lo ve aunque se recargue)
+  setInterval(() => send(Object.assign({ type: 'ordersState' }, readState())), 30000);
   check();
 
   chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
     if (msg.type === 'ordersDiag') { reply({ ok: true, text: diag() }); return; }
     if (msg.type === 'ordersPing') { reply({ ok: true, url: location.pathname }); return; }
   });
-  window.__peyaPedidos = { diag, readOrderDetail, readRecentRows };
+  window.__peyaPedidos = { v: VER, diag, readOrderDetail, readRecentRows };
 })();

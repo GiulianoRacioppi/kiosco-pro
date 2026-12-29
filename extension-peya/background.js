@@ -39,6 +39,9 @@ chrome.runtime.onConnect.addListener(p => {
   if (p.name !== 'puente') return;
   puente = p;
   p.onMessage.addListener(onPuenteMessage);
+  // Al conectarse la página puente: mandarle el último estado de la página de pedidos y engancharla si hace falta
+  if (ordersState) { try { p.postMessage(Object.assign({}, ordersState, { type: 'orders' })); } catch (_) {} }
+  hookOrdersTabs();
   p.onDisconnect.addListener(() => { if (puente === p) puente = null; });
 });
 

@@ -13100,8 +13100,12 @@
                     ${o.ready.error ? `<p class="text-xs font-bold text-red-700 mt-1">⚠️ No se pudo marcar listo: ${escapeHtml(o.ready.error)}</p>` : ''}
                     <div class="flex flex-wrap gap-2 mt-2">
                         ${o.ready.canAsk ? `<button onclick="peyaUI.markOrderReady('${pk}')" class="text-xs bg-white border px-2 py-1 rounded-lg font-bold hover:bg-green-50">✅ Marcar como Listo</button>` : ''}
-                        ${o.cancelled ? '' : `<button onclick="peyaUI.reprintOrder('${pk}')" class="text-xs bg-white border px-2 py-1 rounded-lg font-bold hover:bg-blue-50">🖨️ Comanda otra vez</button>`}
+                        ${o.closed ? '' : `<button onclick="peyaUI.reprintOrder('${pk}')" class="text-xs bg-white border px-2 py-1 rounded-lg font-bold hover:bg-blue-50">🖨️ Comanda otra vez</button>`}
+                        ${o.sale && o.sale.toInvoice > 0 && !o.closed ? `<button onclick="facturarVenta('${o.sale.id}')" class="text-xs bg-white border px-2 py-1 rounded-lg font-bold hover:bg-purple-50">🧾 Facturar</button>` : ''}
+                        ${o.sale ? `<button onclick="showSaleDetail('${o.sale.id}')" class="text-xs bg-white border px-2 py-1 rounded-lg font-bold hover:bg-purple-50">${o.sale.toInvoice > 0 ? '🛒 Ver venta' : '🧾 Facturada · ver venta'}</button>` : ''}
                         ${o.kp.manual ? `<button onclick="peyaUI.prefillOrder('${pk}')" class="text-xs bg-white border px-2 py-1 rounded-lg font-bold hover:bg-red-100">✍️ Cargar a mano</button>` : ''}
+                        ${o.closed && o.status !== 'cargado' ? '' : `<button onclick="peyaUI.cancelPeyaOrder('${pk}')" class="text-xs bg-white border px-2 py-1 rounded-lg font-bold hover:bg-red-50 text-red-600">🚫 Cancelar</button>`}
+                        <button onclick="peyaUI.hidePeyaOrder('${pk}')" class="text-xs bg-white border px-2 py-1 rounded-lg font-bold hover:bg-red-50 text-red-600" title="Quitar de la lista">🗑️</button>
                     </div>
                 </div>`;
                 }).join('');
@@ -40576,6 +40580,7 @@ RESULTADOS:
 
             const r = await registerOrderSale(f, { confirmShort: msg => { playAlarm(); return showConfirmModal('🚨 STOCK INSUFICIENTE para el pedido ' + f.number + ':\n\n' + msg + '\n\n¿Cargarlo igual? Se descuenta lo que hay (queda en 0) y el faltante queda anotado en el pedido.'); } });
             if (!r.ok) { if (r.error) showNotification('❌ ' + r.error, 'error', 10000); return; }
+            if (f.peyaExtra && f.peyaExtra.orderKey && cfg.orders[f.peyaExtra.orderKey]) Object.assign(cfg.orders[f.peyaExtra.orderKey], { status: 'cargado', saleId: r.sale.id, loadError: null });
             if (f.peyaExtra && f.peyaExtra.orderKey) cloudUpdate({ ['orders.' + f.peyaExtra.orderKey + '.status']: 'cargado', ['orders.' + f.peyaExtra.orderKey + '.saleId']: r.sale.id, ['orders.' + f.peyaExtra.orderKey + '.loadedAt']: Date.now() });
             orderLines = [];
             prefillKey = null;
@@ -40768,6 +40773,8 @@ RESULTADOS:
                         continue;
                     }
                     o.status = 'cargado';
+                    o.saleId = r.sale.id;
+                    o.loadError = null;
                     await cloudUpdate({ ['orders.' + o.key + '.status']: 'cargado', ['orders.' + o.key + '.saleId']: r.sale.id,
                         ['orders.' + o.key + '.loadedAt']: Date.now(), ['orders.' + o.key + '.loadError']: null });
                     addEvent({ type: 'pedido', name: '#' + (o.shortCode || '') + ' ' + (o.customer || ''), category: '', by: 'auto', result: 'cargado',
@@ -40795,11 +40802,13 @@ RESULTADOS:
         // Para la lista de comandas: pedidos de PedidosYa de hoy, con su estado en Kiosco Pro
         function comandaOrders() {
             const today = todayISO();
-            return Object.values(cfg.orders || {}).filter(o => o && o.items && o.items.length && formatDateISO(new Date(parseInt(o.firstSeen) || 0)) === today)
+            return Object.values(cfg.orders || {}).filter(o => o && !o.hidden && o.items && o.items.length && formatDateISO(new Date(parseInt(o.firstSeen) || 0)) === today)
                 .sort((x, y) => (y.firstSeen || 0) - (x.firstSeen || 0)).slice(0, 20)
                 .map(o => {
                     let kp;
-                    if (o.cancelled) kp = { text: o.status === 'cargado' ? '🚫 CANCELADO: anulá la venta' : '🚫 Cancelado', cls: 'bg-gray-800 text-white' };
+                    if (o.status === 'anulado') kp = { text: '🚫 Venta anulada en Kiosco Pro', cls: 'bg-gray-800 text-white' };
+                    else if (o.status === 'descartado') kp = { text: '🚫 Cancelado en Kiosco Pro', cls: 'bg-gray-800 text-white' };
+                    else if (o.cancelled) kp = { text: o.status === 'cargado' ? '🚫 CANCELADO: anulá la venta' : '🚫 Cancelado', cls: 'bg-gray-800 text-white' };
                     else if (o.test) kp = { text: 'Pedido de prueba (no se carga)', cls: 'bg-gray-200 text-gray-700' };
                     else if (o.status === 'cargado') kp = { text: '✔ Venta y stock cargados', cls: 'bg-green-200 text-green-800' };
                     else if (o.loadError) kp = { text: '⚠️ No se cargó: ' + o.loadError, cls: 'bg-yellow-200 text-yellow-900', manual: true };
@@ -40808,8 +40817,11 @@ RESULTADOS:
                     const rq = o.readyRequest, er = o.readyError;
                     const done = !!o.readyDone || /listo|entreg|camino|complet/i.test(o.state || '');
                     const pending = !done && !!rq && !(er && er.at >= rq.at) && Date.now() - rq.at < 30 * 60000;
-                    const ready = { done, pending, error: !done && !pending && er ? er.text : '', canAsk: !done && !pending && !o.cancelled && orderAccepted(o) && !!o.externalId };
-                    return Object.assign({}, o, { kp, ready });
+                    const closed = o.cancelled || o.status === 'anulado' || o.status === 'descartado';
+                    const ready = { done, pending, error: !done && !pending && er ? er.text : '', canAsk: !done && !pending && !closed && !!o.externalId };
+                    const sale = o.saleId ? peyaSales().find(x => x.id === o.saleId) : null;
+                    let toInvoice = 0; try { toInvoice = sale ? saleItemsSinFacturar(sale).length : 0; } catch (_) {}
+                    return Object.assign({}, o, { kp, ready, closed, sale: sale ? { id: sale.id, toInvoice } : null });
                 });
         }
         window.peyaComandaOrders = comandaOrders;
@@ -40843,6 +40855,34 @@ RESULTADOS:
             o.readyRequest = { at: Date.now(), by: 'kiosco' };
             o.readyError = null;
             cloudUpdate({ ['orders.' + key + '.readyRequest']: o.readyRequest, ['orders.' + key + '.readyError']: null });
+            try { renderPedidos(); } catch (_) {}
+        }
+        // Cancelar en Kiosco Pro: si ya es venta, se anula (devuelve el stock o queda como merma); si no, se descarta.
+        // En PedidosYa NO se cancela: eso se hace desde su página (la extensión nunca rechaza ni cancela pedidos).
+        async function cancelPeyaOrder(key) {
+            const o = (cfg.orders || {})[key];
+            if (!o) return;
+            if (o.saleId && peyaSales().some(s => s.id === o.saleId)) {
+                await voidOrder(o.saleId);
+                if (peyaSales().some(s => s.id === o.saleId)) return;   // no se anuló
+                o.status = 'anulado';
+                await cloudUpdate({ ['orders.' + key + '.status']: 'anulado' });
+            } else {
+                if (!(await showConfirmModal('¿Cancelar el pedido #' + (o.shortCode || '') + ' en Kiosco Pro?\n\nNo se carga como venta ni descuenta stock.'))) return;
+                o.status = 'descartado';
+                await cloudUpdate({ ['orders.' + key + '.status']: 'descartado' });
+            }
+            addEvent({ type: 'pedido', name: '#' + (o.shortCode || '') + ' ' + (o.customer || ''), category: '', by: 'manual', result: o.status, detail: 'Cancelado en Kiosco Pro' });
+            showNotification('Recordá: en PedidosYa el pedido se cancela desde su página (la extensión no cancela pedidos).', 'warning', 9000);
+            try { renderPedidos(); } catch (_) {}
+        }
+        // Quitar de la lista (no cambia nada más)
+        async function hidePeyaOrder(key) {
+            const o = (cfg.orders || {})[key];
+            if (!o) return;
+            if (o.status === 'por confirmar' && !o.test && !o.cancelled && !(await showConfirmModal('Este pedido todavía no está cargado como venta. ¿Quitarlo igual de la lista?'))) return;
+            o.hidden = true;
+            await cloudUpdate({ ['orders.' + key + '.hidden']: true });
             try { renderPedidos(); } catch (_) {}
         }
         // "Comanda otra vez": la imprime la app de tickets (con lo último que tenga el pedido)
@@ -41389,7 +41429,7 @@ RESULTADOS:
 
         window.peyaUI = {
             tab(k) { tab = k; render(); },
-            prefillOrder, markOrderReady, reprintOrder, dismissUiAlert,
+            prefillOrder, markOrderReady, reprintOrder, dismissUiAlert, cancelPeyaOrder, hidePeyaOrder,
             setAuto, setMode, toggle: toggleListing, cancelPending,
             edit: openEditor, closeEditor, saveEditor,
             addManual, submitOrder, voidOrder, orderLine, orderForm: setOrderForm,

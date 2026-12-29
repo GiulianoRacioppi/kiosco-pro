@@ -460,7 +460,8 @@ async function onOrderRead(o) {
   let cur = (cfg.orders || {})[k];
   const clean = JSON.parse(JSON.stringify(o));
   delete clean.page; delete clean.remaining;
-  if (cur && cur.test && o.test && Date.now() - (cur.lastSeen || 0) > 10 * 60000) cur = null;   // otro pedido de prueba (PedidosYa repite el número)
+  // Otro pedido de prueba (PedidosYa repite el número XXXX-1234): vuelve a aparecer como nuevo después de aceptado, o pasaron 10 min
+  if (cur && cur.test && o.test && ((o.kind === 'nuevo' && cur.acceptedAt && Date.now() - cur.acceptedAt > 60000) || Date.now() - (cur.lastSeen || 0) > 10 * 60000)) cur = null;
   if (!cur) {
     await update({ ['orders.' + k]: Object.assign(clean, { key: k, firstSeen: Date.now(), lastSeen: Date.now(), status: 'por confirmar' }) });
     await addEvent({ type: 'pedido', name: '#' + (o.shortCode || '') + ' ' + (o.customer || ''), category: '', by: 'auto', result: 'leído',
@@ -565,6 +566,16 @@ async function onAcceptResult(m) {
   const o = m.order || {};
   await addEvent({ type: 'aceptar', name: '#' + (o.shortCode || '') + ' ' + (o.customer || ''), category: '', by: 'auto',
     result: m.simulated ? 'simulado' : m.ok ? 'ok' : 'error', detail: m.detail || '' });
+  // Aceptado de verdad: queda marcado y la app de tickets lo imprime (si es un pedido de prueba repetido, cuenta como nuevo)
+  if (m.ok && !m.simulated && m.order && cfg) {
+    const k = orderKey(m.order), cur = (cfg.orders || {})[k], now = Date.now();
+    if (!cur || (cur.test && (cur.acceptedAt ? now - cur.acceptedAt > 60000 : now - (cur.firstSeen || 0) > 10 * 60000))) {
+      const clean = JSON.parse(JSON.stringify(m.order)); delete clean.page; delete clean.remaining;
+      await update({ ['orders.' + k]: Object.assign(clean, { key: k, firstSeen: now, lastSeen: now, acceptedAt: now, state: 'Aceptado', kind: 'aceptado', status: 'por confirmar' }) });
+    } else if (!cur.acceptedAt) {
+      await update({ ['orders.' + k + '.acceptedAt']: now, ['orders.' + k + '.state']: 'Aceptado', ['orders.' + k + '.kind']: 'aceptado', ['orders.' + k + '.lastSeen']: now });
+    }
+  }
   if (!m.ok) showAlert(m.detail || 'No pude aceptar el pedido');
   else $('action-msg').textContent = (m.simulated ? '🧪 ' : '✔ ') + (m.detail || '');
 }

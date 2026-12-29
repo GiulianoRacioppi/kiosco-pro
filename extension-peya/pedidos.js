@@ -257,6 +257,41 @@
       await sleep(800);
     } finally { autoBusy = false; }
   }
+  // ---------- Marcar "Listo para la entrega" (SOLO cuando lo pedís con el botón de Kiosco Pro o de la app de tickets) ----------
+  // Busca el pedido ACEPTADO con ese número (XXXX-1234), toca su "Listo para la entrega" y, si PedidosYa
+  // pregunta "¿listo antes de lo esperado?", toca "Confirmar". Si algo no coincide, no toca nada y avisa.
+  const acceptedTiles = () => Array.from(document.querySelectorAll('#accepted-orders wk-order-active-tile'));
+  const tileId = t => orderId(txt(t.querySelector('.order-id')));
+  async function markReady(msg) {
+    const want = orderId(msg.externalId || '');
+    const code = '#' + (msg.shortCode || '');
+    if (!want) return { ok: false, error: 'el pedido ' + code + ' no tiene número de PedidosYa' };
+    if (!document.querySelector('#accepted-orders')) return { ok: false, error: 'la página de pedidos no está en "Resumen del pedido": abrila ahí' };
+    if (autoBusy) await waitFor(() => !autoBusy, 15000);
+    if (Array.from(document.querySelectorAll('mat-dialog-container')).some(visible)) return { ok: false, error: 'hay una ventana abierta en la página de pedidos: cerrala y tocá de nuevo' };
+    const tiles = acceptedTiles().filter(t => tileId(t) === want);
+    if (tiles.length !== 1) return { ok: false, error: 'no encontré el pedido ' + code + ' (' + want + ') entre los aceptados' + (tiles.length ? ' (hay ' + tiles.length + ')' : ': ¿ya está listo?') };
+    const btns = Array.from(tiles[0].querySelectorAll('wk-order-dispatch-on-tile button')).filter(b => visible(b) && /listo para la entrega/i.test(txt(b)));
+    if (btns.length !== 1) return { ok: false, error: 'no encontré UN botón "Listo para la entrega" en el pedido ' + code };
+    if (btns[0].disabled) return { ok: false, error: 'el botón "Listo para la entrega" está deshabilitado' };
+    autoBusy = true;
+    try {
+      btns[0].click();
+      const stillThere = () => acceptedTiles().some(t => tileId(t) === want);
+      const r = await waitFor(() => {
+        const dlg = Array.from(document.querySelectorAll('wk-order-dispatch-early')).find(visible);
+        if (dlg) return { dlg };
+        return stillThere() ? null : { gone: true };
+      }, 8000);
+      if (r && r.dlg) {
+        const c = Array.from(r.dlg.querySelectorAll('wk-ui-button[data-test=confirm] button')).filter(visible);
+        if (c.length !== 1) return { ok: false, error: 'PedidosYa pidió confirmar pero no encontré "Confirmar": confirmalo vos' };
+        c[0].click();
+      }
+      const gone = await waitFor(() => !stillThere(), 12000);
+      return gone ? { ok: true } : { ok: false, error: 'toqué "Listo para la entrega" pero el pedido ' + code + ' sigue en Aceptados: revisalo' };
+    } finally { autoBusy = false; }
+  }
   function send(msg) { try { chrome.runtime.sendMessage(msg); } catch (_) {} }
   function check() {
     // Detalle abierto → mandar el pedido leído (una vez por pedido y estado)
@@ -315,6 +350,7 @@
     if (msg.type === 'ordersDiag') { reply({ ok: true, text: diag() }); return; }
     if (msg.type === 'ordersPing') { reply({ ok: true, url: location.pathname }); return; }
     if (msg.type === 'record') { recording = !!msg.on; lastSig = ''; if (recording) recordTick(); reply({ ok: true }); return; }
+    if (msg.type === 'markReady') { markReady(msg).then(r => reply(r), e => reply({ ok: false, error: String(e && e.message || e) })); return true; }
     if (msg.type === 'acceptMode') { acceptMode = ['off', 'simulacion', 'real'].includes(msg.mode) ? msg.mode : 'off'; reply({ ok: true, mode: acceptMode }); return; }
   });
   window.__peyaPedidos = { v: VER, diag, readOrderDetail, readRecentRows };

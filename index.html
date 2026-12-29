@@ -13080,6 +13080,7 @@
                 peyaHtml = po.map(o => {
                     const items = (o.items || []).map(i => (i.qty || 1) + 'x ' + i.name + ((i.extras || []).length ? ' (' + i.extras.map(e => e.name).join(', ') + ')' : '') + (i.comment ? ' — ' + i.comment : '')).join(', ');
                     const hora = o.firstSeen ? new Date(o.firstSeen).toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' }) : '';
+                    const pk = String(o.key).replace(/[^A-Za-z0-9_-]/g, '');
                     return `
                 <div class="border-l-4 rounded-lg p-3 border-red-600 bg-red-50 ${o.cancelled ? 'opacity-60' : ''}">
                     <div class="flex flex-wrap justify-between items-start gap-2">
@@ -13094,7 +13095,14 @@
                             <span class="text-xs font-bold px-2 py-1 rounded-full ${o.kp.cls}">${escapeHtml(o.kp.text)}</span>
                         </div>
                     </div>
-                    ${o.kp.manual ? `<div class="mt-2"><button onclick="peyaUI.prefillOrder('${String(o.key).replace(/[^A-Za-z0-9_-]/g, '')}')" class="text-xs bg-white border px-2 py-1 rounded-lg font-bold hover:bg-red-100">✍️ Cargar a mano</button></div>` : ''}
+                    ${o.ready.done ? '<p class="text-xs font-bold text-green-700 mt-1">✅ Listo para la entrega (avisado en PedidosYa)</p>' : ''}
+                    ${o.ready.pending ? '<p class="text-xs font-bold text-blue-700 mt-1">⏳ Marcando listo en PedidosYa…</p>' : ''}
+                    ${o.ready.error ? `<p class="text-xs font-bold text-red-700 mt-1">⚠️ No se pudo marcar listo: ${escapeHtml(o.ready.error)}</p>` : ''}
+                    <div class="flex flex-wrap gap-2 mt-2">
+                        ${o.ready.canAsk ? `<button onclick="peyaUI.markOrderReady('${pk}')" class="text-xs bg-white border px-2 py-1 rounded-lg font-bold hover:bg-green-50">✅ Marcar como Listo</button>` : ''}
+                        ${o.cancelled ? '' : `<button onclick="peyaUI.reprintOrder('${pk}')" class="text-xs bg-white border px-2 py-1 rounded-lg font-bold hover:bg-blue-50">🖨️ Comanda otra vez</button>`}
+                        ${o.kp.manual ? `<button onclick="peyaUI.prefillOrder('${pk}')" class="text-xs bg-white border px-2 py-1 rounded-lg font-bold hover:bg-red-100">✍️ Cargar a mano</button>` : ''}
+                    </div>
                 </div>`;
                 }).join('');
             } catch (e) { console.warn('PedidosYa en comandas:', e); }
@@ -40795,10 +40803,32 @@ RESULTADOS:
                     else if (o.loadError) kp = { text: '⚠️ No se cargó: ' + o.loadError, cls: 'bg-yellow-200 text-yellow-900', manual: true };
                     else if (orderAccepted(o)) kp = { text: isMasterDevice() ? 'Cargando…' : 'Lo carga la compu principal', cls: 'bg-blue-100 text-blue-800' };
                     else kp = { text: 'Esperando que se acepte', cls: 'bg-orange-100 text-orange-800' };
-                    return Object.assign({}, o, { kp });
+                    const rq = o.readyRequest, er = o.readyError;
+                    const done = !!o.readyDone || /listo|entreg|camino|complet/i.test(o.state || '');
+                    const pending = !done && !!rq && !(er && er.at >= rq.at) && Date.now() - rq.at < 30 * 60000;
+                    const ready = { done, pending, error: !done && !pending && er ? er.text : '', canAsk: !done && !pending && !o.cancelled && orderAccepted(o) && !!o.externalId };
+                    return Object.assign({}, o, { kp, ready });
                 });
         }
         window.peyaComandaOrders = comandaOrders;
+        // "Marcar como listo": lo anota y la extensión toca "Listo para la entrega" en PedidosYa
+        function markOrderReady(key) {
+            const o = (cfg.orders || {})[key];
+            if (!o) return;
+            if (!extOn()) showNotification('⚠️ La extensión de PedidosYa no está conectada: lo marca apenas se conecte (o marcalo vos en la página de pedidos).', 'warning', 9000);
+            o.readyRequest = { at: Date.now(), by: 'kiosco' };
+            o.readyError = null;
+            cloudUpdate({ ['orders.' + key + '.readyRequest']: o.readyRequest, ['orders.' + key + '.readyError']: null });
+            try { renderPedidos(); } catch (_) {}
+        }
+        // "Comanda otra vez": la imprime la app de tickets (con lo último que tenga el pedido)
+        function reprintOrder(key) {
+            const o = (cfg.orders || {})[key];
+            if (!o) return;
+            o.reprintAt = Date.now();
+            cloudUpdate({ ['orders.' + key + '.reprintAt']: o.reprintAt });
+            showNotification('🖨️ Comanda pedida: sale por la ticketera de la app de tickets.', 'success', 5000);
+        }
         window.peyaAutoLoadOrders = autoLoadOrders;
 
         async function voidOrder(saleId) {
@@ -41331,7 +41361,7 @@ RESULTADOS:
 
         window.peyaUI = {
             tab(k) { tab = k; render(); },
-            prefillOrder,
+            prefillOrder, markOrderReady, reprintOrder,
             setAuto, setMode, toggle: toggleListing, cancelPending,
             edit: openEditor, closeEditor, saveEditor,
             addManual, submitOrder, voidOrder, orderLine, orderForm: setOrderForm,

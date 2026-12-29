@@ -71,6 +71,13 @@ async function onPuenteMessage(m) {
     if (r && r.text) send({ type: 'diag', price: true, text: r.text });
     else status('✖ ' + ((r && r.error) || 'El portal no respondió: recargá la pestaña del portal.'));
     }, 'diagnóstico de precio');
+  } else if (m.type === 'markReady') {
+    readyChain = readyChain.then(async () => {
+      const tab = await ensureOrdersTab();
+      const r = tab ? await ask(tab.id, { type: 'markReady', externalId: m.externalId, shortCode: m.shortCode }, 45000, 'pedidos.js')
+        : { ok: false, error: 'no está abierta la página de pedidos de PedidosYa' };
+      send({ type: 'readyResult', key: m.key, at: m.at, ok: !!(r && r.ok), error: (r && r.error) || '' });
+    }).catch(() => {});
   } else if (m.type === 'ordersDiag') {
     await ordersDiag();
   } else if (m.type === 'recordStart' || m.type === 'recordStop') {
@@ -301,6 +308,7 @@ async function applyOne(m) {
 
 // ---------- Pedidos (web-ar.us.restaurant-partners.com) — por ahora SOLO diagnóstico ----------
 const ORDERS_URL = 'https://web-ar.us.restaurant-partners.com/*';
+let readyChain = Promise.resolve();   // de a un "listo" por vez
 async function ordersTab() {
   const tabs = await chrome.tabs.query({ url: ORDERS_URL });
   return tabs.find(t => /\/orders/.test(t.url || '')) || tabs[0] || null;

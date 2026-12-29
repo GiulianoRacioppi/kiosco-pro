@@ -131,6 +131,7 @@ onSnapshot(REF, snap => {
   cfg = snap.exists() ? snap.data() : { listings: {}, settings: { mode: 'simulacion' }, events: [] };
   render();
   sendQueue();
+  sendReadyRequests();
   // Pedido de "Traer productos" hecho desde Kiosco Pro
   const req = cfg.bridgeRequest;
   if (req && req.type === 'fetch' && req.at !== lastFetchReq && Date.now() - req.at < 120000) {
@@ -209,6 +210,7 @@ window.addEventListener('message', async ev => {
   else if (m.type === 'orderRead') await onOrderRead(m.order);
   else if (m.type === 'ordersRecent') await onOrdersRecent(m.rows);
   else if (m.type === 'acceptResult') await onAcceptResult(m);
+  else if (m.type === 'readyResult') await onReadyResult(m);
   else if (m.type === 'recordData') await onRecordData(m.list || []);
   else if (m.type === 'recordState') { clearTimeout(recWait); recOn = m.on; $('rec-btn').textContent = m.on ? '⏹ Terminar grabación' : '⏺ Grabar pantallas de pedidos'; $('rec-state').textContent = (m.on ? 'Grabando… ' : 'Grabación: ') + m.count + ' pantalla(s)'; }
   else if (m.type === 'ordersSnapshot') { $('action-msg').textContent = 'Entró un pedido (' + m.reason + '): guardé cómo se ve la página.'; }
@@ -562,6 +564,32 @@ window.setAcceptMode = async v => {
   sendQueue();
 };
 function renderAcceptMode() { const s = $('accept-mode'); if (s && cfg) s.value = (cfg.settings && cfg.settings.acceptMode) || 'off'; }
+// "Marcar como listo" pedido desde Kiosco Pro o la app de tickets → la extensión toca "Listo para la entrega"
+const readySent = {};
+function sendReadyRequests() {
+  if (!cfg || Date.now() - extAlive > 60000) return;
+  for (const o of Object.values(cfg.orders || {})) {
+    const rq = o && o.readyRequest;
+    if (!rq || o.readyDone || o.cancelled || readySent[o.key] === rq.at) continue;
+    if (o.readyError && o.readyError.at >= rq.at) continue;
+    if (Date.now() - rq.at > 30 * 60000) continue;
+    readySent[o.key] = rq.at;
+    $('action-msg').textContent = 'Marcando listo el pedido #' + (o.shortCode || '') + ' en PedidosYa…';
+    toExt({ type: 'markReady', key: o.key, at: rq.at, externalId: o.externalId || '', shortCode: o.shortCode || '' });
+  }
+}
+setInterval(sendReadyRequests, 10000);
+async function onReadyResult(m) {
+  const o = (cfg.orders || {})[m.key] || {};
+  if (m.ok) {
+    await update({ ['orders.' + m.key + '.readyDone']: Date.now(), ['orders.' + m.key + '.state']: 'Listo para la entrega' });
+    $('action-msg').textContent = '✔ Pedido #' + (o.shortCode || '') + ' marcado listo en PedidosYa.';
+  } else {
+    await update({ ['orders.' + m.key + '.readyError']: { at: Date.now(), text: m.error || 'no se pudo' } });
+    showAlert('No pude marcar listo el pedido #' + (o.shortCode || '') + ' en PedidosYa: ' + (m.error || '') + '. Marcalo vos en la página de pedidos.');
+  }
+  await addEvent({ type: 'listo', name: '#' + (o.shortCode || '') + ' ' + (o.customer || ''), category: '', by: 'manual', result: m.ok ? 'ok' : 'error', detail: m.ok ? 'Listo para la entrega' : (m.error || '') });
+}
 async function onAcceptResult(m) {
   const o = m.order || {};
   await addEvent({ type: 'aceptar', name: '#' + (o.shortCode || '') + ' ' + (o.customer || ''), category: '', by: 'auto',

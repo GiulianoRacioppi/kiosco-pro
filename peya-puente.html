@@ -210,7 +210,7 @@ window.addEventListener('message', async ev => {
   else if (m.type === 'ordersRecent') await onOrdersRecent(m.rows);
   else if (m.type === 'acceptResult') await onAcceptResult(m);
   else if (m.type === 'recordData') await onRecordData(m.list || []);
-  else if (m.type === 'recordState') { recOn = m.on; $('rec-btn').textContent = m.on ? '⏹ Terminar grabación' : '⏺ Grabar pantallas de pedidos'; $('rec-state').textContent = (m.on ? 'Grabando… ' : 'Grabación: ') + m.count + ' pantalla(s)'; }
+  else if (m.type === 'recordState') { clearTimeout(recWait); recOn = m.on; $('rec-btn').textContent = m.on ? '⏹ Terminar grabación' : '⏺ Grabar pantallas de pedidos'; $('rec-state').textContent = (m.on ? 'Grabando… ' : 'Grabación: ') + m.count + ' pantalla(s)'; }
   else if (m.type === 'ordersSnapshot') { $('action-msg').textContent = 'Entró un pedido (' + m.reason + '): guardé cómo se ve la página.'; }
 });
 setInterval(() => {
@@ -545,8 +545,12 @@ async function onRecordData(list) {
   } catch (e) { $('action-msg').textContent = '✖ No se pudo enviar: ' + (e.code || e.message); }
 }
 window.copyRecording = () => { $('action-msg').textContent = 'Copiando grabación…'; toExt({ type: 'recordCopy' }); };
+let recWait = null;
 window.toggleRecord = () => {
-  if (Date.now() - extAlive > 60000) { $('action-msg').textContent = '✖ La extensión no está conectada.'; return; }
+  if (Date.now() - extAlive > 60000) { $('rec-state').textContent = '✖ La extensión no está conectada: abrí chrome://extensions, prendé la de PedidosYa y tocá ↻.'; return; }
+  $('rec-state').textContent = recOn ? 'Terminando…' : 'Arrancando grabación…';
+  clearTimeout(recWait);
+  recWait = setTimeout(() => { $('rec-state').textContent = '✖ La extensión no respondió: en chrome://extensions tocá ↻ en la de PedidosYa (tiene que decir 0.9.1) y después F5 acá.'; }, 6000);
   toExt({ type: recOn ? 'recordStop' : 'recordStart' });
 };
 window.setAcceptMode = async v => {

@@ -20,7 +20,8 @@
     return out;
   }
   // Teléfonos, mails y direcciones no hacen falta para entender la página: se tapan
-  const mask = t => t.replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, '[mail]').replace(/\+?\d[\d\s-]{8,}\d/g, '[número]');
+  // (el número de orden es solo dígitos y se deja; un teléfono tiene + o espacios/guiones)
+  const mask = t => t.replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, '[mail]').replace(/\+\d[\d\s-]{7,}\d|\b\d{2,4}[\s-]\d{3,4}[\s-]?\d{3,4}\b/g, '[número]');
 
   function diag() {
     const out = [];
@@ -44,17 +45,155 @@
         if (el.hasAttribute(a)) attrs.push(a + '=' + String(el.getAttribute(a)).slice(0, 40));
       });
       const own = Array.from(el.childNodes).filter(n => n.nodeType === 3).map(n => clean(n.textContent)).join(' ').slice(0, 60);
-      out.push('  '.repeat(Math.min(depth, 14)) + el.tagName.toLowerCase() + (attrs.length ? ' ' + attrs.join(' ') : '') + (own ? ' "' + own + '"' : ''));
-      if (el.tagName === 'IFRAME') out.push('  '.repeat(Math.min(depth + 1, 14)) + '[iframe ' + (() => { try { const u = new URL(el.src, location.href); return u.origin + u.pathname; } catch (_) { return el.src; } })() + ']');
-      if (el.shadowRoot) { out.push('  '.repeat(Math.min(depth + 1, 14)) + '#shadow'); Array.from(el.shadowRoot.children).forEach(c => walk(c, depth + 2)); }
+      out.push('  '.repeat(Math.min(depth, 30)) + el.tagName.toLowerCase() + (attrs.length ? ' ' + attrs.join(' ') : '') + (own ? ' "' + own + '"' : ''));
+      if (el.tagName === 'IFRAME') out.push('  '.repeat(Math.min(depth + 1, 30)) + '[iframe ' + (() => { try { const u = new URL(el.src, location.href); return u.origin + u.pathname; } catch (_) { return el.src; } })() + ']');
+      if (el.shadowRoot) { out.push('  '.repeat(Math.min(depth + 1, 30)) + '#shadow'); Array.from(el.shadowRoot.children).forEach(c => walk(c, depth + 2)); }
       Array.from(el.children).forEach(c => walk(c, depth + 1));
     })(document.body, 0);
     return mask(out.join('\n'));
   }
 
+  // ---------- Vigía de pedidos (solo mira los contadores de la página /orders) ----------
+  // Columnas: #new-orders ("Nuevo") y #accepted-orders ("Aceptado"), cada una con su
+  // [data-test=ordersLength]; abajo "N pedidos perdidos hoy". Cuando sube un contador avisa
+  // y guarda un diagnóstico de la página con el pedido a la vista (para programar la lectura).
+  const countIn = sel => {
+    const el = document.querySelector(sel + ' [data-test=ordersLength]');
+    if (!el) return null;
+    const n = parseInt(clean(el.textContent), 10);
+    return isNaN(n) ? null : n;
+  };
+  function readState() {
+    const lostEl = document.querySelector('.order-expired-counter');
+    const lost = lostEl ? parseInt(clean(lostEl.textContent), 10) : null;
+    const closed = !!document.querySelector('wk-warning-closed-restaurant-v3, wk-availability-circle-icon.CLOSED');
+    // Tarjetas de la columna Nuevo: código corto, cantidad de productos y minutos que quedan para aceptar
+    const tiles = Array.from(document.querySelectorAll('#new-orders wk-order-new-tile')).map(t => ({
+      code: clean((t.querySelector('.order-id') || {}).textContent || ''), items: clean((t.querySelector('.items-count') || {}).textContent || ''),
+      minutes: parseInt(clean((t.querySelector('wk-ui-display-remaining-time') || {}).textContent || ''), 10) || null }));
+    return { onOrders: /^\/orders/.test(location.pathname), newCount: countIn('#new-orders'), accepted: countIn('#accepted-orders'),
+      lost: isNaN(lost) ? null : lost, closed, tiles,
+      acceptedTiles: Array.from(document.querySelectorAll('#accepted-orders wk-order-active-tile')).map(t => ({
+        code: clean((t.querySelector('.short-code') || {}).textContent || ''), id: clean((t.querySelector('.order-id') || {}).textContent || ''),
+        items: clean((t.querySelector('.items-count') || {}).textContent || ''),
+        tags: Array.from(t.querySelectorAll('wk-order-tags-list wk-ui-tag')).map(x => clean(x.textContent)).filter(Boolean) })) };
+  }
+  // ---------- Lectura del DETALLE de un pedido (la ventana que se abre al tocar un pedido) ----------
+  // Estructura vista (Pedidos recientes): wk-order-recent-modal > [data-test=order-state] (estado),
+  // [data-test=order-header] ("Pedido n.º 26", .e2e-order-external-id, hora),
+  // [data-test=order-customer] .name, wk-order-items .item-line (.item-amount, .item-name, .item-price),
+  // .comment ("Medio de pago: Efectivo"), .total, .payment-tag. Solo lee lo que ya está en pantalla.
+  const txt = el => el ? clean(el.innerText || el.textContent) : '';
+  // "ARS5,400.00" / "ARS 5.400,00" / "$ 900" / "EUR3.95" → número
+  function money(t) {
+    const m = clean(t).replace(/ARS|EUR|USD|\$|\s/gi, '');
+    if (!m) return null;
+    if (/^\d{1,3}(,\d{3})*(\.\d+)?$/.test(m)) return parseFloat(m.replace(/,/g, ''));
+    if (/^\d{1,3}(\.\d{3})*(,\d+)?$/.test(m)) return parseFloat(m.replace(/\./g, '').replace(',', '.'));
+    const n = parseFloat(m.replace(/,/g, ''));
+    return isNaN(n) ? null : n;
+  }
+  const MONEY_RE = /(ARS|EUR|USD|\$)\s?[\d.,]+/i;
+  // Número de orden tal cual se ve (ej. "1234567890" o "XXXX-1234"), sin espacios
+  const orderId = t => clean(t).replace(/\s+/g, '') || null;
+  function readOrderDetail() {
+    const itemsRoot = Array.from(document.querySelectorAll('wk-order-items')).find(visible);
+    if (!itemsRoot) return null;
+    // Dos ventanas: wk-order-recent-modal (Pedidos recientes) y wk-order-active-modal (pedido en curso)
+    const box = itemsRoot.closest('wk-order-recent-modal, wk-order-active-modal, wk-order-new-modal, .wk-ui-drawer, [role=dialog], mat-dialog-container') || document.body;
+    const kind = box.matches('wk-order-active-modal') ? 'aceptado' : box.matches('wk-order-recent-modal') ? 'reciente' : 'otro';
+    const header = box.querySelector('[data-test=order-header], wk-order-modal-content-header');
+    const title = txt(header && header.querySelector('.header'));                 // "Pedido n.º 26"
+    const shortCode = ((title.match(/(\d+)\s*$/) || [])[1]) || null;
+    const externalId = orderId(txt(box.querySelector('.e2e-order-external-id')));
+    const time = ((txt(header).match(/\b\d{1,2}:\d{2}\b/) || [])[0]) || null;
+    const remaining = parseInt(txt(header && header.querySelector('wk-ui-display-remaining-time')), 10) || null;
+    const state = txt(box.querySelector('[data-test=order-state] [data-test=title]')) || (kind === 'aceptado' ? 'Aceptado' : null);
+    const stateNote = txt(box.querySelector('[data-test=order-state] [data-test=description]')) || null;
+    const customer = txt(box.querySelector('[data-test=order-customer] .name, wk-order-modal-customer-section .name')) || null;
+    const items = [];
+    for (const line of itemsRoot.querySelectorAll('.item-line')) {
+      const qty = parseFloat(txt(line.querySelector('.item-amount')).replace(/[^\d.,]/g, '').replace(',', '.')) || 1;
+      const name = txt(line.querySelector('.item-name p') || line.querySelector('.item-name'));
+      const total = money(txt(line.querySelector('.item-price')));
+      const item = line.closest('.item') || line.parentElement;
+      // Extras: .item-modifier (cantidad, nombre, precio) y comentario del producto (.item-comment)
+      const extras = [];
+      let comment = null;
+      if (item) {
+        for (const mod of item.querySelectorAll('.item-modifier')) {
+          const mq = parseFloat(txt(mod.querySelector('.modifier-amount')).replace(/[^\d.,]/g, '').replace(',', '.'));
+          const mn = txt(mod.querySelector('.modifier-name'));
+          if (mn) extras.push({ qty: isNaN(mq) ? null : mq, name: mn, price: money(txt(mod.querySelector('.modifier-price'))) });
+        }
+        // Por si viniera con otro formato: cualquier opción que no esté en .item-modifier
+        for (const el of item.querySelectorAll('[class*="option" i], [class*="topping" i], [class*="choice" i], [class*="extra" i], [class*="sub-item" i]')) {
+          if (line.contains(el) || el.closest('.item-modifier, .comment, .item-comment')) continue;
+          const t = txt(el);
+          if (t && !extras.some(x => x.name === t || t.includes(x.name))) extras.push({ qty: null, name: t, price: null });
+        }
+        comment = txt(item.querySelector('.item-comment')) || null;
+      }
+      if (name) items.push({ qty, name, total, unit: total != null && qty ? Math.round(total / qty * 100) / 100 : null, extras, comment });
+    }
+    const comments = Array.from(box.querySelectorAll('.comment')).filter(c => !c.classList.contains('item-comment')).map(txt).filter(Boolean);
+    const payment = txt(box.querySelector('.payment-tag')) || ((comments.join(' ').match(/Medio de pago:\s*([^·]+)/i) || [])[1] || '').trim() || null;
+    const total = money((txt(box.querySelector('.total')).match(MONEY_RE) || [])[0] || '');
+    const discounts = Array.from(box.querySelectorAll('wk-order-discount')).map(txt).filter(Boolean);
+    const tags = Array.from(box.querySelectorAll('wk-order-tags-list wk-ui-tag')).map(txt).filter(Boolean);
+    if (!externalId && !shortCode) return null;
+    return { externalId, shortCode, time, remaining, state, stateNote, customer, items, comments, payment, total, discounts, tags, kind,
+      test: tags.some(t => /prueba/i.test(t)) || /prueba/i.test(stateNote || ''), page: location.pathname };
+  }
+  // Tabla de "Pedidos recientes": sirve para ver estados (ej. Cancelado) sin abrir cada pedido
+  function readRecentRows() {
+    return Array.from(document.querySelectorAll('mat-row')).filter(visible).map(r => ({
+      time: txt(r.querySelector('.time-cell')) || null,
+      externalId: orderId(txt(r.querySelector('.order-id-cell .text-content'))),
+      shortCode: txt(r.querySelector('.short-code')).replace(/\D/g, '') || null,
+      customer: txt(r.querySelector('.details-cell')) || null,
+      total: money(txt(r.querySelector('.total-cell'))),
+      status: txt(r.querySelector('.status-cell wk-ui-tag')) || null,
+      reason: txt(r.querySelector('.decline-reason')) || null
+    })).filter(x => x.externalId || x.shortCode);
+  }
+
+  let last = null;
+  let lastDetailKey = '', lastRecentKey = '';
+  function send(msg) { try { chrome.runtime.sendMessage(msg); } catch (_) {} }
+  function check() {
+    // Detalle abierto → mandar el pedido leído (una vez por pedido y estado)
+    const d = readOrderDetail();
+    if (d) {
+      const k = JSON.stringify(d);
+      if (k !== lastDetailKey) { lastDetailKey = k; send({ type: 'orderRead', order: d }); }
+    }
+    if (/^\/recent-orders/.test(location.pathname)) {
+      const rows = readRecentRows();
+      const k = JSON.stringify(rows);
+      if (rows.length && k !== lastRecentKey) { lastRecentKey = k; send({ type: 'ordersRecent', rows }); }
+    }
+    const s = readState();
+    const key = JSON.stringify(s);
+    if (last && key === JSON.stringify(last)) return;
+    const prev = last;
+    last = s;
+    send(Object.assign({ type: 'ordersState' }, s));
+    if (!prev || !s.onOrders) return;
+    const up = (a, b) => a != null && b != null && a > b;
+    if (up(s.newCount, prev.newCount) || up(s.accepted, prev.accepted)) {
+      // Esperar un momento a que se dibuje la tarjeta del pedido y guardar cómo se ve
+      setTimeout(() => send({ type: 'ordersSnapshot', reason: up(s.newCount, prev.newCount) ? 'nuevo' : 'aceptado', text: diag() }), 2500);
+    }
+  }
+  new MutationObserver(() => { clearTimeout(check.t); check.t = setTimeout(check, 400); })
+    .observe(document.documentElement, { subtree: true, childList: true, characterData: true });
+  setInterval(check, 5000);
+  check();
+
   chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
     if (msg.type === 'ordersDiag') { reply({ ok: true, text: diag() }); return; }
     if (msg.type === 'ordersPing') { reply({ ok: true, url: location.pathname }); return; }
   });
-  window.__peyaPedidos = { diag };
+  window.__peyaPedidos = { diag, readOrderDetail, readRecentRows };
 })();

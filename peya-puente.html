@@ -54,6 +54,12 @@
     <h2>Cola de cambios <span id="q-count" class="muted"></span></h2>
     <div id="queue"></div>
   </section>
+  <section class="card" style="grid-column:1/-1">
+    <h2>Pedidos de PedidosYa</h2>
+    <div id="orders-state"></div>
+    <p class="muted">La extensión solo LEE la página de pedidos (nunca acepta, rechaza ni marca listo). Cada pedido que abrís ahí se anota solo acá y en Kiosco Pro.</p>
+    <div id="orders-list"></div>
+  </section>
   <section class="card" style="grid-column:1/-1;border:2px solid #fa0050">
     <h2>Prueba real con UN producto</h2>
     <p class="muted">Toca de verdad el interruptor en el portal (y la ventana "Hasta que lo vuelva a activar" al pausar). Después recarga el portal y verifica. El automático sigue en simulación.</p>
@@ -191,6 +197,10 @@ window.addEventListener('message', async ev => {
   else if (m.type === 'diag') { await copyText(m.text); $(m.price ? 'test-msg' : 'action-msg').textContent = '✔ Diagnóstico' + (m.price ? ' de precio' : m.orders ? ' de pedidos' : '') + ' copiado (' + m.text.length + ' caracteres). Pegalo en el chat con Claude.'; }
   else if (m.type === 'status') { $('action-msg').textContent = m.text; if (testing) $('test-msg').textContent = m.text; }
   else if (m.type === 'testResult') await onTestResult(m);
+  else if (m.type === 'orders') onOrdersState(m);
+  else if (m.type === 'orderRead') await onOrderRead(m.order);
+  else if (m.type === 'ordersRecent') await onOrdersRecent(m.rows);
+  else if (m.type === 'ordersSnapshot') { $('action-msg').textContent = 'Entró un pedido (' + m.reason + '): guardé cómo se ve la página.'; }
 });
 setInterval(() => {
   if (Date.now() - extAlive > 60000) { $('st-ext').textContent = 'Extensión: no detectada'; $('st-ext').className = 'pill bad'; }
@@ -401,6 +411,7 @@ window.showPriceNow = () => {
 };
 function render() {
   renderTestSelect();
+  renderOrders();
   const mode = (cfg.settings && cfg.settings.mode) || 'simulacion';
   $('st-mode').textContent = mode === 'real' ? 'MODO REAL' : 'Modo simulación';
   $('st-mode').className = 'pill ' + (mode === 'real' ? 'bad' : 'warn');
@@ -414,6 +425,90 @@ function render() {
       <b>${esc(e.type)}</b><span>${esc(e.category)}${e.category ? ' › ' : ''}${esc(e.name)}</span><span class="muted">${esc(e.result)}</span>
       ${e.detail ? `<span class="muted" style="width:100%">${esc(e.detail)}</span>` : ''}</div>`).join('') : '<p class="muted">Sin movimientos.</p>';
 }
+
+// ---------- Pedidos de PedidosYa (página web-ar.us.restaurant-partners.com/orders) ----------
+// La extensión SOLO LEE esa página. Acá se anotan los pedidos leídos en el documento de PedidosYa
+// (campo "orders") para que Kiosco Pro los muestre como "por confirmar". Nunca se acepta ni se
+// toca nada en la página de pedidos.
+let ordersSt = null;
+const orderKey = o => 'o_' + String(o.externalId || ('c' + (o.shortCode || '') + '_' + new Date().toISOString().slice(0, 10))).replace(/[^A-Za-z0-9_-]/g, '_');
+function onOrdersState(s) {
+  const prev = ordersSt;
+  ordersSt = Object.assign({ at: Date.now() }, s);
+  renderOrdersState();
+  if (prev && s.newCount != null && prev.newCount != null && s.newCount > prev.newCount) {
+    const t = (s.tiles || [])[0];
+    showAlert('¡PEDIDO NUEVO en PedidosYa' + (t && t.code ? ' ' + t.code : '') + '! Aceptalo en la página de pedidos' + (t && t.minutes ? ' (quedan ' + t.minutes + ' min)' : '') + '.');
+  }
+  if (prev && s.lost != null && prev.lost != null && s.lost > prev.lost) showAlert('Se PERDIÓ un pedido de PedidosYa (no se aceptó a tiempo).');
+}
+async function onOrderRead(o) {
+  if (!cfg || !o) return;
+  const k = orderKey(o);
+  const cur = (cfg.orders || {})[k];
+  const clean = JSON.parse(JSON.stringify(o));
+  delete clean.page; delete clean.remaining;
+  if (!cur) {
+    await update({ ['orders.' + k]: Object.assign(clean, { key: k, firstSeen: Date.now(), lastSeen: Date.now(), status: 'por confirmar' }) });
+    await addEvent({ type: 'pedido', name: '#' + (o.shortCode || '') + ' ' + (o.customer || ''), category: '', by: 'auto', result: 'leído',
+      detail: (o.items || []).map(i => i.qty + ' × ' + i.name).join(', ') + (o.test ? ' (pedido de prueba)' : '') });
+  } else {
+    const f = { ['orders.' + k + '.lastSeen']: Date.now() };
+    if (o.state && o.state !== cur.state) f['orders.' + k + '.state'] = o.state;
+    if (o.items && o.items.length && JSON.stringify(o.items) !== JSON.stringify(cur.items)) f['orders.' + k + '.items'] = clean.items;
+    if (o.customer && !cur.customer) f['orders.' + k + '.customer'] = o.customer;
+    if (/cancel/i.test(o.state || '') && !cur.cancelled) {
+      f['orders.' + k + '.cancelled'] = true;
+      if (cur.status === 'cargado') showAlert('PedidosYa CANCELÓ el pedido #' + (o.shortCode || '') + ' que ya está cargado en Kiosco Pro: anulalo ahí.');
+    }
+    await update(f);
+  }
+}
+async function onOrdersRecent(rows) {
+  if (!cfg) return;
+  const f = {};
+  for (const r of rows || []) {
+    const k = orderKey(r);
+    const cur = (cfg.orders || {})[k];
+    if (!cur) {
+      f['orders.' + k] = { key: k, externalId: r.externalId, shortCode: r.shortCode, time: r.time, customer: r.customer, total: r.total,
+        state: r.status, stateNote: r.reason, items: [], firstSeen: Date.now(), lastSeen: Date.now(), status: 'sin detalle',
+        cancelled: /cancel/i.test(r.status || '') };
+    } else if (r.status && r.status !== cur.state) {
+      f['orders.' + k + '.state'] = r.status;
+      if (/cancel/i.test(r.status) && !cur.cancelled) {
+        f['orders.' + k + '.cancelled'] = true;
+        if (cur.status === 'cargado') showAlert('PedidosYa CANCELÓ el pedido #' + (r.shortCode || '') + ' que ya está cargado en Kiosco Pro: anulalo ahí.');
+      }
+    }
+  }
+  if (Object.keys(f).length) await update(f);
+}
+function renderOrdersState() {
+  const el = $('orders-state');
+  if (!el) return;
+  const s = ordersSt;
+  if (!s || Date.now() - s.at > 120000) { el.innerHTML = '<span class="pill warn">Página de pedidos: no detectada</span> <span class="muted">Abrí web-ar.us.restaurant-partners.com/orders en este Chrome.</span>'; return; }
+  el.innerHTML = (s.closed ? '<span class="pill warn">Local CERRADO en PedidosYa</span> ' : '<span class="pill ok">Local abierto</span> ')
+    + '<span class="pill ' + (s.newCount ? 'bad' : 'ok') + '">Nuevos: ' + (s.newCount == null ? '?' : s.newCount) + '</span> '
+    + '<span class="pill">Aceptados: ' + (s.accepted == null ? '?' : s.accepted) + '</span> '
+    + (s.lost ? '<span class="pill bad">Perdidos hoy: ' + s.lost + '</span>' : '')
+    + (s.onOrders ? '' : ' <span class="muted">(estás en otra sección: dejá abierta "Resumen del pedido" para que avise)</span>');
+}
+function renderOrders() {
+  renderOrdersState();
+  const el = $('orders-list');
+  if (!el || !cfg) return;
+  const L = Object.values(cfg.orders || {}).sort((a, b) => (b.firstSeen || 0) - (a.firstSeen || 0)).slice(0, 15);
+  el.innerHTML = L.length ? L.map(o => `<div class="row" style="flex-wrap:wrap">
+      <b>#${esc(o.shortCode || '?')}</b><span>${esc(o.time || new Date(o.firstSeen).toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' }))}</span>
+      <span>${esc(o.customer || '')}</span>
+      <span class="muted">${esc(o.state || '')}${o.test ? ' · prueba' : ''}${o.cancelled ? ' · CANCELADO' : ''} · ${esc(o.status || '')}</span>
+      <span style="width:100%">${(o.items || []).map(i => esc(i.qty + ' × ' + i.name) + (i.extras && i.extras.length ? ' <span class="muted">(' + i.extras.map(x => esc((x.qty ? x.qty + ' × ' : '') + x.name)).join(', ') + ')</span>' : '') + (i.comment ? ' <i class="muted">“' + esc(i.comment) + '”</i>' : '')).join(' · ') || '<span class="muted">sin detalle: abrilo en la página de pedidos</span>'}
+        ${o.total != null ? ' · <b>$' + Number(o.total).toLocaleString('es-AR') + '</b>' : ''}${o.payment ? ' · ' + esc(o.payment) : ''}</span></div>`).join('')
+    : '<p class="muted">Todavía no se leyó ningún pedido. Se anotan solos cuando abrís un pedido en la página de pedidos.</p>';
+}
+setInterval(renderOrdersState, 30000);
 </script>
 </body>
 </html>

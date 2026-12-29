@@ -30,6 +30,9 @@ function exclusive(fn, label) {
 // Progreso que manda el portal mientras lee
 chrome.runtime.onMessage.addListener((m, sender) => {
   if (m && m.type === 'progress' && sender.tab) status(m.text);
+  if (m && m.type === 'ordersState' && sender.tab) { ordersState = Object.assign({ at: Date.now() }, m); send(Object.assign({}, m, { type: 'orders' })); }
+  if (m && m.type === 'ordersSnapshot' && sender.tab) saveOrdersSnapshot(m);
+  if (m && (m.type === 'orderRead' || m.type === 'ordersRecent') && sender.tab) send(m);   // la página puente lo anota en Kiosco Pro
 });
 
 chrome.runtime.onConnect.addListener(p => {
@@ -64,6 +67,8 @@ async function onPuenteMessage(m) {
     }, 'diagnóstico de precio');
   } else if (m.type === 'ordersDiag') {
     await ordersDiag();
+  } else if (m.type === 'ordersSnapCopy') {
+    await copyOrdersSnapshot();
   } else if (m.type === 'diag') {
     await exclusive(async () => {
     const tab = await portalTab();
@@ -295,3 +300,27 @@ async function ordersDiag() {
   if (r && r.text) send({ type: 'diag', orders: true, text: r.text });
   else status('✖ ' + ((r && r.error) || 'La página de pedidos no respondió: recargala (F5).'));
 }
+
+let ordersState = null;
+// Guarda los últimos diagnósticos tomados cuando entró un pedido (para programar la lectura)
+async function saveOrdersSnapshot(m) {
+  const s = await chrome.storage.local.get('orderSnaps');
+  const list = (s.orderSnaps || []).concat({ at: Date.now(), reason: m.reason, text: m.text }).slice(-3);
+  await chrome.storage.local.set({ orderSnaps: list });
+  send({ type: 'ordersSnapshot', reason: m.reason, at: Date.now() });
+}
+async function copyOrdersSnapshot() {
+  const s = await chrome.storage.local.get('orderSnaps');
+  const last = (s.orderSnaps || []).slice(-1)[0];
+  if (!last) return status('Todavía no se guardó ninguno: se guarda solo cuando entra un pedido con la página de pedidos abierta.');
+  send({ type: 'diag', orders: true, text: 'Guardado al entrar un pedido (' + last.reason + ') el ' + new Date(last.at).toLocaleString('es-AR') + '\n' + last.text });
+}
+// Si la página de pedidos ya estaba abierta antes de instalar/recargar la extensión, se le carga el vigía
+async function hookOrdersTabs() {
+  try {
+    for (const t of await chrome.tabs.query({ url: ORDERS_URL })) {
+      try { await chrome.scripting.executeScript({ target: { tabId: t.id }, files: ['pedidos.js'] }); } catch (_) {}
+    }
+  } catch (_) {}
+}
+hookOrdersTabs();

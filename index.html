@@ -29438,7 +29438,7 @@
             if (!periods || periods.length === 0) return { weeklyAvg: 0, weeklyPeak: 0 };
             const weeklyAvg = periods.reduce((a, b) => a + b, 0) / periods.length;
             const weeklyPeak = Math.max(...periods);
-            return { weeklyAvg, weeklyPeak };
+            return { weeklyAvg, weeklyPeak, weeks: periods.length };
         }
 
         function predictDemand(productId, daysAhead = 7) {
@@ -31038,7 +31038,18 @@ No alcanza para todo: "Con la plata de hoy" es lo que conviene comprar primero (
             const daily = m && m.stockDays > 0 ? Math.max(0, m.sold) / Math.max(m.stockDays, COMPRAS_MIN_STOCK_DAYS) : 0;
             const week = dem && dem.week ? dem.week : null;
             const stock = getProductStock(product);
-            let suggested = Math.max(0, Math.ceil(daily * days * (1 + safety / 100) - stock - 1e-9));
+            let need = daily * days * (1 + safety / 100);
+            // Tope: nunca más de lo que vendió en su mejor semana (pico histórico, con 4+ semanas de historia)
+            // llevado a los días a cubrir. Con 1,4/día y pico 8/semana sugería 18 para 14 días (dic 2026).
+            let byPeak = false, peakCap = 0;
+            if (need > 0 && !(product.saleByWeight && product.weightPerUnit > 0)) {
+                const wk = getWeeklyHistoricalStats(product.id);
+                if (wk.weeks >= 4 && wk.weeklyPeak > 0) {
+                    peakCap = wk.weeklyPeak * days / 7;
+                    if (need > peakCap) { need = peakCap; byPeak = true; }
+                }
+            }
+            let suggested = Math.max(0, Math.ceil(need - stock - 1e-9));
             // Mínimo en góndola: aunque venda poco, que haya al menos N (si vendió en los últimos 60 días).
             const minShelf = getComprasMinShelf();
             const isWeight = product.saleByWeight && product.weightPerUnit > 0;
@@ -31062,7 +31073,7 @@ No alcanza para todo: "Con la plata de hoy" es lo que conviene comprar primero (
             const lowShelf = !isWeight && soldRecently && minShelf > 0 && stock < minShelf;
             // Lo mínimo para no quedarse sin (llegar al mínimo en góndola, o a 2 si no hay mínimo)
             const minBuy = lastUnit ? Math.min(suggested, Math.max(0, Math.ceil(Math.max(minShelf, 2) - Math.max(0, stock) - 1e-9))) : 0;
-            return { daily, weekSold: week ? Math.max(0, week.sold) : 0, weekDaily: week ? week.demandDaily : 0, trend, stock, daysLeft, suggested, daysOut, urgent: daysLeft <= 3 || lastUnit, lastUnit, lowShelf, minBuy, byMinShelf, minShelf };
+            return { daily, weekSold: week ? Math.max(0, week.sold) : 0, weekDaily: week ? week.demandDaily : 0, trend, stock, daysLeft, suggested, daysOut, urgent: daysLeft <= 3 || lastUnit, lastUnit, lowShelf, minBuy, byMinShelf, minShelf, byPeak, peakCap };
         }
 
         // Vida útil (aprendida de compras o cargada a mano) contra lo sugerido: si se puede
@@ -31244,7 +31255,7 @@ No alcanza para todo: "Con la plata de hoy" es lo que conviene comprar primero (
                             : trend < 0 ? '<span class="text-blue-600 font-bold" title="Más de 30% abajo del promedio">↓</span>'
                             : '<span class="text-gray-400 font-bold" title="Cerca del promedio">=</span>';
                         const peakText = hasHist
-                            ? `<p class="text-xs text-gray-600">Semana: pico histórico <b>${fmtNumber(wk.weeklyPeak, 0)}</b> · prom <b>${fmtNumber(wk.weeklyAvg, 1)}</b> · últ. semana <b>${comprasQtyText(r.weekSold)}</b> ${arrow}</p>`
+                            ? `<p class="text-xs text-gray-600">Semana: pico histórico <b>${fmtNumber(wk.weeklyPeak, 0)}</b> · prom <b>${fmtNumber(wk.weeklyAvg, 1)}</b> · últ. semana <b>${comprasQtyText(r.weekSold)}</b> ${arrow}${r.byPeak ? ` · <span class="text-blue-700">tope: pico × ${getComprasTargetDays()} días = ${fmtNumber(r.peakCap, 0)}</span>` : ""}</p>`
                             : `<p class="text-xs text-gray-600">Últ. semana <b>${comprasQtyText(r.weekSold)}</b> ${arrow}</p>`;
                         // Stock actual en un cuadro: es lo primero que hay que ver.
                         const isW = r.product.saleByWeight && r.product.weightPerUnit > 0;
@@ -31253,7 +31264,7 @@ No alcanza para todo: "Con la plata de hoy" es lo que conviene comprar primero (
                             : (r.daysLeft <= 7 || r.lowShelf) ? 'border-yellow-400 bg-yellow-50 text-yellow-800'
                             : 'border-green-400 bg-green-50 text-green-700';
                         const outText = r.daysOut > 0
-                            ? `<p class="text-[11px] text-red-600 font-medium">Sin stock ${r.daysOut} día${r.daysOut === 1 ? '' : 's'} en el último mes: la venta real puede ser mayor${r.daysOut >= STOCKOUT_SAFETY_MIN_DAYS ? ' (el sugerido ya suma el margen)' : ''}</p>` : '';
+                            ? `<p class="text-[11px] text-red-600 font-medium">Sin stock ${r.daysOut} día${r.daysOut === 1 ? '' : 's'} en el último mes: la venta real puede ser mayor${r.byPeak ? '' : r.daysOut >= STOCKOUT_SAFETY_MIN_DAYS ? ' (el sugerido ya suma el margen)' : ''}</p>` : '';
                         const cut = r.budgetQty !== undefined && r.budgetQty < r.suggested;
                         const budgetText = cut
                             ? (r.budgetQty > 0 ? `<span class="text-xs font-bold text-orange-700">Hoy: ${comprasQtyText(r.budgetQty)} u.</span>` : '<span class="text-xs font-bold text-gray-500">⏸ Esperar</span>')

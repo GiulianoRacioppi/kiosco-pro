@@ -23105,7 +23105,7 @@
                 const histRows = ((parseFloat(l.initialRepaid) || 0) > 0 ? '<tr><td class="py-1">' + fmtD(l.date) + '</td><td>Ya devuelto al cargarlo</td><td class="text-right">$' + formatMoney(l.initialRepaid) + '</td><td class="text-right">$' + formatMoney(running) + '</td><td></td></tr>' : '') +
                     hist.map(r => {
                         running = Math.max(0, Math.round((running - (parseFloat(r.amount) || 0)) * 100) / 100);
-                        const what = r.kind === 'payroll' ? 'Sueldo' + (r.periodKey ? ' (' + escapeHtml(r.periodKey.replace(/-(1|2)$/, (m0, h) => h === '1' ? ' 1.ª q.' : ' 2.ª q.')) + ')' : '')
+                        const what = r.kind === 'advance' ? 'Adelanto' + (r.periodKey ? ' (' + escapeHtml(r.periodKey.replace(/-(1|2)$/, (m0, h) => h === '1' ? ' 1.ª q.' : ' 2.ª q.')) + ')' : '') : r.kind === 'payroll' ? 'Sueldo' + (r.periodKey ? ' (' + escapeHtml(r.periodKey.replace(/-(1|2)$/, (m0, h) => h === '1' ? ' 1.ª q.' : ' 2.ª q.')) + ')' : '')
                             : 'Pago extra' + (r.dest === 'cash' ? ' a Caja' : r.dest === 'bank' ? ' a Cuenta' : ' en mano al dueño');
                         return '<tr class="border-t"><td class="py-1">' + fmtD(r.date) + '</td><td>' + what + '</td><td class="text-right">$' + formatMoney(r.amount) + '</td><td class="text-right">$' + formatMoney(running) + '</td><td class="text-right">' +
                             (r.kind === 'extra' ? '<button onclick="removeLoanRepayment(\'' + l.id + '\', \'' + r.id + '\')" class="text-gray-400 hover:text-red-600 px-1" title="Borrar este pago">✕</button>' : '') + '</td></tr>';
@@ -23302,7 +23302,7 @@
             (l.repayments || []).forEach(x => {
                 const a = parseFloat(x.amount) || 0;
                 let dest = x.dest;
-                if (x.kind === 'payroll') { const pay = (appState.payrollPayments || []).find(pp => pp.id === x.payId); dest = pay && pay.source === 'bank' ? 'bank' : 'cash'; }
+                if (x.kind === 'payroll' || x.kind === 'advance') { const pay = (appState.payrollPayments || []).find(pp => pp.id === x.payId); dest = pay && pay.source === 'bank' ? 'bank' : 'cash'; }
                 if (dest === 'cash' || dest === 'bank') { r[dest] += a; r.in += a; }
             });
             (l.withdrawals || []).forEach(w => (w.parts || []).forEach(pt => { r[pt.target] -= parseFloat(pt.amount) || 0; r.out += parseFloat(pt.amount) || 0; }));
@@ -23526,33 +23526,82 @@
             if (source === 'cash' && amount > (parseFloat(appState.cash) || 0)) { showNotification('No hay suficiente en Caja', 'error'); return; }
             if (source === 'bank' && amount > (parseFloat(appState.bank) || 0)) { showNotification('No hay suficiente en Cuenta', 'error'); return; }
             if (calc.configured && amount > calc.amount && !(await showConfirmModal('El adelanto ($' + formatMoney(amount) + ') es más de lo que le queda por cobrar en la quincena ($' + formatMoney(calc.amount) + ').\nLo que sobre ($' + formatMoney(Math.round((amount - calc.amount) * 100) / 100) + ') se le descuenta de las próximas quincenas. ¿Cargarlo igual?'))) return;
+            // Préstamo: se le puede descontar una parte del adelanto (lo descontado no sale de la caja)
+            let loanDed = 0, loanItems0 = [];
+            const openLoans = getEmployeeLoans(empId).filter(isLoanCollecting).filter(l => loanBalance(l) > 0)
+                .sort((a, b) => (a.date || '').localeCompare(b.date || '') || (a.timestamp || 0) - (b.timestamp || 0));
+            if (openLoans.length) {
+                const owed = Math.round(openLoans.reduce((s, l) => s + loanBalance(l), 0) * 100) / 100;
+                const rawL = await showPromptModal(emp.name + ' debe $' + formatMoney(owed) + ' de préstamo.\n¿Cuánto le descontás de este adelanto de $' + formatMoney(amount) + '? (0 = nada)\nLo descontado no sale de la caja: le das en mano el adelanto menos eso.', '0');
+                if (rawL === null || rawL === undefined) return;
+                loanDed = Math.min(amount, owed, Math.max(0, Math.round((parseFloat(String(rawL).replace(/\./g, '').replace(',', '.')) || 0) * 100) / 100));
+                let left = loanDed;
+                openLoans.forEach(l => { if (!(left > 0)) return; const a = Math.min(left, loanBalance(l)); loanItems0.push({ loan: l, amount: Math.round(a * 100) / 100, balanceAfter: Math.round((loanBalance(l) - a) * 100) / 100 }); left = Math.round((left - a) * 100) / 100; });
+                if (loanDed > 0 && !(await showConfirmModal('Adelanto de $' + formatMoney(amount) + ' − préstamo $' + formatMoney(loanDed) + '\n' +
+                    loanItems0.map(i => '• ' + (i.loan.note || 'Préstamo') + (i.loan.origin === 'owner' ? ' (plata tuya: queda en el negocio a tu nombre)' : ' (del negocio)') + ': le queda debiendo $' + formatMoney(i.balanceAfter)).join('\n') +
+                    '\n\n👉 Dale en mano: $' + formatMoney(amount - loanDed) + '\nEl adelanto cuenta completo ($' + formatMoney(amount) + ') para la quincena. ¿Seguir?'))) return;
+            }
+            const hand = Math.round((amount - loanDed) * 100) / 100;
+            if (source === 'cash' && hand > (parseFloat(appState.cash) || 0)) { showNotification('No hay suficiente en Caja', 'error'); return; }
             const now = Date.now();
             const today = formatDateISO(new Date(now));
-            const expenseId = 'WITHDRAW-' + now;
-            if (source === 'cash') appState.cash -= amount; else appState.bank -= amount;
-            appState.expenses.push({
-                id: expenseId, date: today, accrualDate: q.end, concept: 'Adelanto sueldo ' + emp.name + ' (' + q.label + ')', amount, source,
-                type: 'withdrawal', withdrawalType: 'salary', user: appState.currentUser ? appState.currentUser.name : null, timestamp: now
+            const user = appState.currentUser ? appState.currentUser.name : null;
+            const expenseId = hand > 0 ? 'WITHDRAW-' + now : null;
+            const advId = 'ADV-' + now;
+            if (source === 'cash') appState.cash -= hand; else appState.bank -= hand;
+            if (hand > 0) appState.expenses.push({
+                id: expenseId, date: today, accrualDate: q.end, concept: 'Adelanto sueldo ' + emp.name + ' (' + q.label + ')' + (loanDed > 0 ? ' · devuelve $' + formatMoney(loanDed) + ' de préstamo' : ''), amount: hand, source,
+                type: 'withdrawal', withdrawalType: 'salary', user, timestamp: now
             });
+            const extra = {};
+            if (loanDed > 0) {
+                extra.loanOffsetExpenseId = 'WITHDRAW-LOANOFF-' + now;
+                appState.expenses.push({ id: extra.loanOffsetExpenseId, date: today, accrualDate: q.end, concept: 'Adelanto ' + emp.name + ': devolución de préstamo (' + q.label + ')', amount: loanDed, source: 'loan-offset', type: 'withdrawal', withdrawalType: 'salary', user, timestamp: now });
+                if (!Array.isArray(appState.capitalAdjustments)) appState.capitalAdjustments = [];
+                extra.loanDeduction = loanDed;
+                extra.loanItems = loanItems0.map((it, i) => {
+                    const l = (appState.employeeLoans || []).find(x => x.id === it.loan.id);
+                    if (!l) return null;
+                    const repId = 'LREP-' + now + '-' + i;
+                    let adjId = null;
+                    if (l.origin === 'owner') {
+                        adjId = 'ADJ-MANUAL-LOAN-' + now + '-' + i;
+                        appState.capitalAdjustments.push({ id: adjId, date: today, amount: it.amount, target: 'none', concept: 'Devolución préstamo ' + emp.name + ' (adelanto)' + (l.note ? ' (' + l.note + ')' : ''), loanId: l.id, user, timestamp: now });
+                    }
+                    l.repayments = (l.repayments || []).concat({ id: repId, date: today, amount: it.amount, kind: 'advance', periodKey, payId: advId, adjId, timestamp: now });
+                    if (loanBalance(l) <= 0) { l.status = 'paid'; l.paidAt = now; }
+                    touchEmp(l);
+                    return { loanId: l.id, amount: it.amount, repId, adjId };
+                }).filter(Boolean);
+            }
             if (!Array.isArray(appState.payrollPayments)) appState.payrollPayments = [];
-            appState.payrollPayments.push(touchEmp({ id: 'ADV-' + now, kind: 'advance', employeeId: empId, recId: calc.rec ? calc.rec.id : null, periodKey, amount, date: today, source, expenseId, status: 'active' }));
+            appState.payrollPayments.push(touchEmp(Object.assign({ id: advId, kind: 'advance', employeeId: empId, recId: calc.rec ? calc.rec.id : null, periodKey, amount, date: today, source, expenseId, status: 'active' }, extra)));
             saveToLocalStorage();
             renderEmployeePeriod();
             renderAll(); // Caja/Cuenta del costado y Finanzas
-            showNotification('💸 Adelanto de $' + formatMoney(amount) + ' a ' + emp.name + ' registrado', 'success');
+            showNotification('💸 Adelanto de $' + formatMoney(amount) + ' a ' + emp.name + ' registrado' + (loanDed > 0 ? ' · devolvió $' + formatMoney(loanDed) + ' del préstamo: dale en mano $' + formatMoney(hand) : ''), 'success');
         }
 
         async function deleteSalaryAdvance(advId) {
             const adv = (appState.payrollPayments || []).find(p => p && p.id === advId && p.kind === 'advance' && p.status !== 'deleted');
             if (!adv) return;
             if (getPayrollPayment(adv.employeeId, adv.periodKey)) { showNotification('La quincena ya está pagada: no se puede borrar el adelanto', 'warning'); return; }
-            if (!(await showConfirmModal('¿Borrar el adelanto de $' + formatMoney(adv.amount) + '? La plata vuelve a ' + (adv.source === 'bank' ? 'Cuenta' : 'Caja') + '.'))) return;
+            if (!(await showConfirmModal('¿Borrar el adelanto de $' + formatMoney(adv.amount) + '? La plata vuelve a ' + (adv.source === 'bank' ? 'Cuenta' : 'Caja') + '.' + ((parseFloat(adv.loanDeduction) || 0) > 0 ? ' También se deshace la devolución de $' + formatMoney(adv.loanDeduction) + ' del préstamo.' : '')))) return;
             const idx = adv.expenseId ? appState.expenses.findIndex(e => e.id === adv.expenseId) : -1;
             if (idx !== -1) {
                 const exp = appState.expenses[idx];
                 if (exp.source === 'bank') appState.bank += exp.amount; else appState.cash += exp.amount;
                 appState.expenses.splice(idx, 1);
             }
+            if (adv.loanOffsetExpenseId) appState.expenses = appState.expenses.filter(e => e.id !== adv.loanOffsetExpenseId);
+            (adv.loanItems || []).forEach(it => {
+                const l = (appState.employeeLoans || []).find(x => x.id === it.loanId);
+                if (it.adjId) appState.capitalAdjustments = (appState.capitalAdjustments || []).filter(a => a.id !== it.adjId);
+                if (!l) return;
+                l.repayments = (l.repayments || []).filter(r => r.id !== it.repId);
+                if (l.status === 'paid' && loanBalance(l) > 0) l.status = 'active';
+                touchEmp(l);
+            });
             adv.status = 'deleted';
             touchEmp(adv);
             saveToLocalStorage();

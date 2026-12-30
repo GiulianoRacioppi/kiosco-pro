@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Kiosco Pro – PedidosYa",
-  "version": "0.13.1",
-  "description": "Pausa, activa, cambia precios y sube fotos de publicaciones del portal de PedidosYa según Kiosco Pro, y lee los pedidos.",
+  "version": "0.14.0",
+  "description": "Pausa, activa, cambia precios, sube fotos y crea productos en el portal de PedidosYa según Kiosco Pro, y lee los pedidos.",
   "permissions": [
     "storage",
     "scripting",
@@ -16,7 +16,8 @@
     "https://upload.wikimedia.org/*",
     "https://live.staticflickr.com/*",
     "https://*.vteximg.com.br/*",
-    "https://images.openfoodfacts.org/*"
+    "https://images.openfoodfacts.org/*",
+    "https://*.vtexassets.com/*"
   ],
   "background": {
     "service_worker": "background.js"

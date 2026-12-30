@@ -565,6 +565,110 @@
     return { ok: true, w: pf.w, h: pf.h };
   }
 
+  // ---------- Alta de productos (lo pide la persona tocando "Publicar" en Kiosco Pro) ----------
+  // Recorrido grabado: categoría → "Agregar un producto" → foto (Editar foto → Confirmar → Subiendo) →
+  // nombre, descripción y precio → Confirmar → aparece "Agregado de producto en revisión".
+  // Nunca toca Eliminar, opcionales, etiquetas, promociones ni el estado del local.
+  function findCategory(category) {
+    const { layout, list } = categoryCandidates();
+    return { layout, matches: list.filter(el => catName(el) === clean(category)) };
+  }
+  async function closeDrawer(d) {
+    if (!d || !d.isConnected) return;
+    const c = deepOne('[data-testid=drawer-cancel-btn]', d) || deepOne('[data-testid=ReusableDrawerHeader-close-ico]', d);
+    if (c) { c.click(); await sleep(1000); }
+  }
+  async function createCategoryNamed(category) {
+    const btns = deepAll('[data-testid=add-category-btn]').filter(visible);
+    if (btns.length !== 1) return { ok: false, error: 'No encontré "Agregar una categoría".' };
+    btns[0].click();
+    const d = await waitFor(() => dialogs().find(x => deepOne('input[name=name]', x)), 10000);
+    if (!d) return { ok: false, error: 'No se abrió la ventana para crear la categoría.' };
+    setNativeValue(deepOne('input[name=name]', d), category);
+    await sleep(600);
+    const ok = deepAll('[data-testid=drawer-confirm-btn]', d).filter(visible);
+    if (ok.length !== 1 || ok[0].disabled) { await closeDrawer(d); return { ok: false, error: 'No pude confirmar la categoría nueva.' }; }
+    ok[0].click();
+    const closed = await waitFor(() => (!d.isConnected || !visible(d)) ? true : null, 15000);
+    if (!closed) { await closeDrawer(d); return { ok: false, error: 'La ventana de la categoría no se cerró.' }; }
+    const found = await waitFor(() => findCategory(category).matches.length === 1 ? true : null, 15000);
+    return found ? { ok: true } : { ok: false, error: 'Creé la categoría "' + category + '" pero no aparece en la lista.' };
+  }
+  async function uploadPhotoInto(drawer, pf) {
+    const files = deepAll('input[type=file]').filter(i => drawer.contains(i));
+    if (files.length !== 1) return files.length ? 'Hay ' + files.length + ' campos de foto: no sé cuál es.' : 'No encontré el campo de la foto.';
+    const dt = new DataTransfer(); dt.items.add(pf.file);
+    files[0].files = dt.files;
+    files[0].dispatchEvent(new Event('input', { bubbles: true }));
+    files[0].dispatchEvent(new Event('change', { bubbles: true }));
+    const crop = await waitFor(() => drawerTitled('Editar foto'), 15000);
+    if (!crop) return 'Puse la foto pero no apareció "Editar foto".';
+    await sleep(1500);
+    const ok1 = deepAll('[data-testid=drawer-confirm-btn]', crop).filter(visible);
+    if (ok1.length !== 1 || ok1[0].disabled) return 'No encontré el Confirmar de "Editar foto".';
+    ok1[0].click();
+    if (!(await waitFor(() => !drawerTitled('Editar foto') ? true : null, 10000))) return '"Editar foto" no se cerró.';
+    await sleep(800);
+    if (!(await waitFor(() => /subiendo/i.test(textLines(drawer, true).join(' ')) ? null : true, 90000))) return 'La foto quedó "Subiendo ..." más de 90 segundos.';
+    await sleep(1000);
+    return null;
+  }
+  async function createProduct(d) {
+    await dismissNags();
+    const prob = sessionProblem();
+    if (prob) return { ok: false, error: prob };
+    if (dialogs().length) return { ok: false, error: 'Hay una ventana abierta en el portal: cerrala a mano antes.' };
+    if (!(d.price > 0) || !clean(d.name) || !clean(d.description)) return { ok: false, error: 'Faltan el nombre, la descripción o el precio.' };
+    let pf;
+    try { pf = await photoFile(d.dataUrl, d.filename); } catch (e) { return { ok: false, error: 'No pude preparar la foto: ' + e.message }; }
+    let { layout, matches } = findCategory(d.category);
+    if (!matches.length && d.createCategory) {
+      progress('Creando la categoría "' + d.category + '" en PedidosYa…');
+      const c = await createCategoryNamed(d.category);
+      if (!c.ok) return c;
+      ({ layout, matches } = findCategory(d.category));
+    }
+    if (!matches.length) return { ok: false, error: 'No encontré la categoría exacta "' + d.category + '" en el portal.' };
+    if (matches.length > 1) return { ok: false, error: 'Hay más de una categoría "' + d.category + '".' };
+    const prods = await openCategory({ el: matches[0], name: clean(d.category) }, layout);
+    if (!prods) return { ok: false, error: 'No se abrió la categoría "' + d.category + '".' };
+    if (prods.some(x => x.name.toLowerCase() === clean(d.name).toLowerCase())) return { ok: false, exists: true, error: 'Ya hay un "' + d.name + '" en "' + d.category + '": no creo otro.' };
+    const adds = deepAll('[data-testid=add-product-btn]').filter(visible);
+    if (adds.length !== 1) return { ok: false, error: 'No encontré un solo "Agregar un producto" en la categoría.' };
+    adds[0].click();
+    const dr = await waitFor(() => drawerTitled('Agregar un producto'), 10000);
+    if (!dr) return { ok: false, error: 'No se abrió "Agregar un producto".' };
+    await sleep(800);
+    const fail = async (msg) => {
+      const st = shortStructure(document.body);
+      const crop = drawerTitled('Editar foto');
+      if (crop) await closeDrawer(crop);
+      await closeDrawer(dr);
+      return { ok: false, error: msg + ' No guardé nada.', structure: st };
+    };
+    // La categoría ya viene elegida: tiene que ser esta
+    const combo = deepAll('[role=combobox]', dr).find(c => { const fc = c.closest('.MuiFormControl-root'); return fc && /categor/i.test(clean((deepOne('label', fc) || {}).textContent)); });
+    if (!combo || clean(combo.textContent).toLowerCase() !== clean(d.category).toLowerCase()) return fail('El formulario no tiene elegida la categoría "' + d.category + '" (dice "' + (combo ? clean(combo.textContent) : '?') + '").');
+    const err = await uploadPhotoInto(dr, pf);
+    if (err) return fail(err);
+    const nameIn = deepOne('input[name=name]', dr), descIn = deepOne('textarea[name=description]', dr), priceIn = deepOne('input[name=unitPrice]', dr);
+    if (!nameIn || !descIn || !priceIn) return fail('No encontré los campos de nombre, descripción o precio.');
+    setNativeValue(nameIn, clean(d.name)); await sleep(300);
+    setNativeValue(descIn, clean(d.description)); await sleep(300);
+    setNativeValue(priceIn, String(Math.round(d.price))); await sleep(600);
+    if (clean(nameIn.value) !== clean(d.name) || parseFloat(priceIn.value) !== Math.round(d.price)) return fail('Los datos no quedaron cargados en el formulario.');
+    const saves = deepAll('[data-testid=drawer-confirm-btn]', dr).filter(visible);
+    if (saves.length !== 1) return fail('No encontré un solo Confirmar en "Agregar un producto".');
+    if (saves[0].disabled || saves[0].getAttribute('aria-disabled') === 'true') return fail('El Confirmar está deshabilitado (falta algún dato).');
+    saves[0].click();
+    const closed = await waitFor(() => (!dr.isConnected || !visible(dr)) ? true : null, 20000);
+    if (!closed) return fail('Toqué Confirmar pero "Agregar un producto" no se cerró (' + clean(textLines(dr, true).filter(t => /requerid|obligator|inv[aá]lid|error/i.test(t)).join(' · ')).slice(0, 120) + ').');
+    await sleep(2500);
+    const v = await locate(d.category, clean(d.name));
+    if (!v.ok) return { ok: false, created: true, error: 'Confirmé el alta pero todavía no lo veo en la lista: fijate en el portal. (' + v.error + ')' };
+    return { ok: true, price: v.price, active: v.active, photo: v.photo, photoUrl: v.photoUrl || null, w: pf.w, h: pf.h };
+  }
+
   // Abre la edición, copia su estructura (sin guardar) y la cierra
   async function priceDiag(category, name) {
     await dismissNags();
@@ -650,6 +754,7 @@
     const job = msg.type === 'readAll' ? readAll() : msg.type === 'locate' ? locate(msg.category, msg.name).then(x => { delete x._item; return x; })
       : msg.type === 'apply' ? apply(msg.category, msg.name, msg.action)
       : msg.type === 'setPrice' ? setPrice(msg.category, msg.name, msg.price).then(x => { if (x && x.structure) { x.error += ' (Lo que vi: usá "Diagnóstico de precio" en la página puente.)'; delete x.structure; } delete x._item; return x; })
+      : msg.type === 'createProduct' ? createProduct(msg).then(x => { if (x && x.structure) { x.error += ' (Guardé cómo se veía la pantalla.)'; } return x; })
       : msg.type === 'setPhoto' ? setPhoto(msg.category, msg.name, msg.dataUrl, msg.filename).then(x => { if (x && x.structure) { x.error += ' (Guardé cómo se veía la pantalla.)'; } delete x._item; return x; })
       : msg.type === 'priceDiag' ? priceDiag(msg.category, msg.name).then(x => { delete x._item; return x; })
       : Promise.resolve({ ok: false, error: 'orden desconocida' });
@@ -658,5 +763,5 @@
   });
 
   // Para pruebas locales
-  window.__peyaPortal = { readAll, locate, diag, categoryCandidates, apply, setPrice, priceDiag, setPhoto };
+  window.__peyaPortal = { readAll, locate, diag, categoryCandidates, apply, setPrice, priceDiag, setPhoto, createProduct };
 })();

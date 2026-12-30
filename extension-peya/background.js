@@ -11,7 +11,7 @@ let queue = [];                // última cola recibida
 let mode = 'simulacion';
 let priceMode = 'simulacion';  // los precios tienen su propio modo
 // Las fotos las pide la persona tocando una foto en Kiosco Pro: se suben de verdad (no hay simulación)
-const isReal = x => x.action === 'photo' || (x.action === 'price' ? priceMode : mode) === 'real';
+const isReal = x => x.action === 'photo' || x.action === 'create' || (x.action === 'price' ? priceMode : mode) === 'real';
 let busy = false;
 let lastAction = 0;
 const done = new Set();        // órdenes ya resueltas en esta sesión (listingId:pendingAt)
@@ -210,7 +210,7 @@ async function process() {
         const r = await exclusive(() => applyOne(item), (item.action === 'price' ? 'precio de ' : item.action === 'photo' ? 'foto de ' : item.action === 'pause' ? 'pausar ' : 'activar ') + '"' + item.name + '"');
         if (r.retryLater) { status(r.detail + ' · queda pendiente'); break; }
         done.add(doneKey); // no se reintenta: si falló, queda en Error
-        send({ type: 'result', action: item.action, listingId: item.listingId, pendingAt: item.pendingAt, simulated: false, ok: r.ok, state: r.state || null, price: r.price || null, photo: r.photo, photoUrl: r.photoUrl || null, detail: r.detail });
+        send({ type: 'result', action: item.action, listingId: item.listingId, pendingAt: item.pendingAt, simulated: false, ok: r.ok, state: r.state || null, price: r.price || null, photo: r.photo, photoUrl: r.photoUrl || null, exists: !!r.exists, created: !!r.created, detail: r.detail });
         if (!r.ok) alertPuente('"' + item.category + ' › ' + item.name + '": ' + r.detail, { name: item.name, category: item.category });
         continue;
       }
@@ -296,22 +296,43 @@ async function applyPrice(tab, m) {
 }
 
 // Sube la foto elegida en Kiosco Pro a UN producto y lo verifica volviendo a Menú.
-async function applyPhoto(tab, m) {
-  if (!/^https:\/\//.test(m.url || '')) return { ok: false, detail: 'La foto no tiene una dirección válida' };
-  status('Bajando la foto para "' + m.name + '"…');
-  let dataUrl;
+// Baja una foto (dirección https o una foto sacada con el celu, que llega como data:image) y la deja lista para el portal
+async function fetchPhoto(url) {
+  if (/^data:image\//.test(url || '')) return { dataUrl: url };
+  if (!/^https:\/\//.test(url || '')) return { error: 'La foto no tiene una dirección válida' };
   try {
-    const res = await fetch(m.url, { credentials: 'omit' });
-    if (!res.ok) return { ok: false, detail: 'No pude bajar la foto (' + res.status + ')' };
+    const res = await fetch(url, { credentials: 'omit' });
+    if (!res.ok) return { error: 'No pude bajar la foto (' + res.status + ')' };
     const blob = await res.blob();
-    if (!/^image\//.test(blob.type)) return { ok: false, detail: 'La dirección no es una imagen' };
-    if (blob.size > 15 * 1024 * 1024) return { ok: false, detail: 'La foto pesa demasiado' };
+    if (!/^image\//.test(blob.type)) return { error: 'La dirección no es una imagen' };
+    if (blob.size > 15 * 1024 * 1024) return { error: 'La foto pesa demasiado' };
     const buf = new Uint8Array(await blob.arrayBuffer());
     let bin = ''; for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
-    dataUrl = 'data:' + blob.type + ';base64,' + btoa(bin);
-  } catch (e) { return { ok: false, detail: 'No pude bajar la foto: ' + e.message }; }
+    return { dataUrl: 'data:' + blob.type + ';base64,' + btoa(bin) };
+  } catch (e) { return { error: 'No pude bajar la foto: ' + e.message }; }
+}
+// Crea UN producto nuevo en el portal (lo pidió la persona con "Publicar" en Kiosco Pro) y lo verifica
+async function applyCreate(tab, m) {
+  status('Bajando la foto para "' + m.name + '"…');
+  const f = await fetchPhoto(m.url);
+  if (f.error) return { ok: false, detail: f.error };
+  status('Creando "' + m.name + '" en ' + m.category + ' (PedidosYa)…');
+  try { await chrome.tabs.update(tab.id, { url: MENU_URL }); await waitTabComplete(tab.id, 30000); await new Promise(r => setTimeout(r, 4000)); } catch (_) {}
+  const r = await ask(tab.id, { type: 'createProduct', category: m.category, name: m.name, description: m.description, price: m.price, createCategory: !!m.createCategory, dataUrl: f.dataUrl, filename: (m.name || 'foto').replace(/[^\w]+/g, '_') + '.jpg' }, 240000);
+  if (r.created || r.ok) await chrome.storage.local.set({ changes: (await changeLog()).concat(Date.now()) });
+  if (!r.ok) {
+    if (r.structure) reportUnknown({ type: 'uiUnknown', sig: 'alta:' + m.name + ':' + Date.now(), what: 'No pude crear "' + m.name + '": ' + r.error, level: 'error', page: 'menú', text: r.structure });
+    return { ok: false, exists: !!r.exists, created: !!r.created, detail: r.error || 'falló' };
+  }
+  return { ok: true, price: r.price, state: r.active === true ? 'active' : 'paused', photo: r.photo, photoUrl: r.photoUrl, detail: 'Creado en PedidosYa: queda "en revisión" hasta que lo aprueben' };
+}
+async function applyPhoto(tab, m) {
+  status('Bajando la foto para "' + m.name + '"…');
+  const f = await fetchPhoto(m.url);
+  if (f.error) return { ok: false, detail: f.error };
+  const dataUrl = f.dataUrl;
   status('Subiendo la foto de "' + m.name + '" al portal…');
-  const r = await ask(tab.id, { type: 'setPhoto', category: m.category, name: m.name, dataUrl, filename: (m.url.split('/').pop() || 'foto').split('?')[0] }, 180000);
+  const r = await ask(tab.id, { type: 'setPhoto', category: m.category, name: m.name, dataUrl, filename: /^data:/.test(m.url) ? 'foto.jpg' : (m.url.split('/').pop() || 'foto').split('?')[0] }, 180000);
   if (!r.ok) {
     if (r.structure) reportUnknown({ type: 'uiUnknown', sig: 'foto:' + m.name + ':' + Date.now(), what: 'No pude subir la foto de "' + m.name + '": ' + r.error, level: 'error', page: 'menú', text: r.structure });
     return { ok: false, detail: r.error || 'falló' };
@@ -343,6 +364,7 @@ async function applyOne(m) {
     if (!tab) return later('No encontré la pestaña del portal abierta');
     if (m.action === 'price') return await applyPrice(tab, m);
     if (m.action === 'photo') return await applyPhoto(tab, m);
+    if (m.action === 'create') return await applyCreate(tab, m);
     const verbo = m.action === 'pause' ? 'Pausando' : 'Activando';
     status(verbo + ' "' + m.name + '" en ' + m.category + '…');
     const r = await ask(tab.id, { type: 'apply', category: m.category, name: m.name, action: m.action }, 60000);

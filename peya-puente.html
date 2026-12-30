@@ -91,7 +91,7 @@
 
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/12.9.0/firebase-app.js";
-import { getFirestore, doc, onSnapshot, updateDoc, setDoc, arrayUnion } from "https://www.gstatic.com/firebasejs/12.9.0/firebase-firestore.js";
+import { getFirestore, doc, onSnapshot, updateDoc, setDoc, getDoc, arrayUnion } from "https://www.gstatic.com/firebasejs/12.9.0/firebase-firestore.js";
 
 const app = initializeApp({
   apiKey: "AIzaSyBqYqLew5sf41zrQGr_GLm8d22hanNtWvg",
@@ -103,6 +103,7 @@ const app = initializeApp({
 });
 const db = getFirestore(app);
 const REF = doc(db, 'kioscos', 'peyaConfig');
+const DREF = doc(db, 'kioscos', 'peyaDrafts');   // artículos para publicar (alta de productos)
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
@@ -123,6 +124,51 @@ let cfg = null;
 let extAlive = 0;          // último mensaje de la extensión
 let lastFetchReq = null;   // último pedido de "Traer productos" atendido
 const simulatedSent = new Set();
+
+// ---------- Alta de productos ----------
+// Kiosco Pro marca un artículo para publicar (status 'cola'); acá se le pasa a la extensión, que lo crea
+// en el portal. Las fotos sacadas con el celu están aparte (kioscos/peyaPhoto_<id>), se cargan una vez.
+let drafts = {};
+const photoCache = {};
+onSnapshot(DREF, snap => {
+  drafts = (snap.exists() && snap.data().drafts) || {};
+  loadPhotoRefs();
+  sendQueue();
+}, () => {});
+async function loadPhotoRefs() {
+  for (const d of Object.values(drafts)) {
+    if (d.status !== 'cola' || !d.photoRef || photoCache[d.photoRef]) continue;
+    try { const s = await getDoc(doc(db, 'kioscos', d.photoRef)); if (s.exists() && s.data().dataUrl) { photoCache[d.photoRef] = s.data().dataUrl; sendQueue(); } } catch (_) {}
+  }
+}
+function draftQueue() {
+  return Object.values(drafts).filter(d => d.status === 'cola' && d.requestedAt && Date.now() - d.requestedAt < 24 * 3600000)
+    .map(d => Object.assign({}, d, { _url: d.photoRef ? photoCache[d.photoRef] : d.photoUrl }))
+    .filter(d => d._url && d.price > 0)
+    .sort((a, b) => a.requestedAt - b.requestedAt).slice(0, 3)
+    .map(d => ({ listingId: 'draft:' + d.id, category: d.category, name: d.name, description: d.description, price: d.price, url: d._url, createCategory: !!d.createCategory,
+      action: 'create', by: 'manual', pendingAt: d.requestedAt }));
+}
+async function onCreateResult(r) {
+  const id = String(r.listingId || '').replace(/^draft:/, '');
+  const d = drafts[id];
+  if (!d || d.status !== 'cola' || d.requestedAt !== r.pendingAt) return;
+  const P = 'drafts.' + id + '.';
+  const f = { [P + 'error']: r.ok ? null : (r.detail || 'falló') };
+  f[P + 'status'] = r.ok ? 'publicado' : r.exists ? 'existe' : 'error';
+  if (r.ok) f[P + 'publishedAt'] = Date.now();
+  try { await updateDoc(DREF, f); } catch (_) {}
+  if (r.ok) {
+    // Queda ENLAZADO al artículo de Kiosco Pro (1 unidad), así descuenta stock, se pausa sin stock y sigue los precios
+    const lid = peyaListingId(d.category, d.name);
+    const prev = (cfg && cfg.listings || {})[lid];
+    const base = prev || { id: lid, category: d.category, name: d.name, description: d.description, pending: null, error: null, missing: false, createdAt: Date.now() };
+    await update({ ['listings.' + lid]: Object.assign({}, base, { price: r.price || d.price, photo: r.photo === undefined ? true : r.photo, photoUrl: r.photoUrl || base.photoUrl || null,
+      linked: true, recipe: [{ productId: d.productId, qty: 1 }], auto: true, confirmed: r.state || 'paused', pausedBy: null, inReview: true, fromDraft: id }) });
+  }
+  await addEvent({ type: 'alta', listingId: 'draft:' + id, name: d.name, category: d.category, by: 'manual', result: r.ok ? 'ok' : 'error', detail: r.detail || '' });
+  if (!r.ok && !r.exists) showAlert('No se pudo crear "' + d.name + '" en PedidosYa: ' + (r.detail || ''));
+}
 
 // ---------- Firebase ----------
 onSnapshot(REF, snap => {
@@ -187,7 +233,8 @@ function queue() {
     // Fotos: las pide la persona tocando una foto en Kiosco Pro (no hace falta que esté enlazada)
     .concat(Object.values(cfg.listings || {}).filter(l => l.photoPending && l.photoPending.url && !l.missing && Date.now() - l.photoPending.at < 6 * 3600000)
       .sort((a, b) => a.photoPending.at - b.photoPending.at)
-      .map(l => ({ listingId: l.id, category: l.category, name: l.name, action: 'photo', url: l.photoPending.url, by: l.photoPending.by, pendingAt: l.photoPending.at })));
+      .map(l => ({ listingId: l.id, category: l.category, name: l.name, action: 'photo', url: l.photoPending.url, by: l.photoPending.by, pendingAt: l.photoPending.at })))
+    .concat(draftQueue());
 }
 function sendQueue() {
   if (!cfg) return;
@@ -230,6 +277,7 @@ toExt({ type: 'ping' });
 async function onResult(r) {
   if (r.action === 'price') return onPriceResult(r);
   if (r.action === 'photo') return onPhotoResult(r);
+  if (r.action === 'create') return onCreateResult(r);
   const l = cfg && cfg.listings && cfg.listings[r.listingId];
   if (!l || !l.pending || l.pending.at !== r.pendingAt) return; // ya no es la orden vigente
   if (r.simulated) {
@@ -452,7 +500,7 @@ function render() {
   $('st-mode').className = 'pill ' + (mode === 'real' ? 'bad' : 'warn');
   const q = queue();
   $('q-count').textContent = q.length ? '(' + q.length + ')' : '';
-  $('queue').innerHTML = q.length ? q.map(x => `<div class="row"><b>${x.action === 'pause' ? 'Pausar' : x.action === 'price' ? 'Precio $' + x.price : x.action === 'photo' ? 'Subir foto' : 'Activar'}</b>
+  $('queue').innerHTML = q.length ? q.map(x => `<div class="row"><b>${x.action === 'pause' ? 'Pausar' : x.action === 'price' ? 'Precio $' + x.price : x.action === 'photo' ? 'Subir foto' : x.action === 'create' ? 'Crear producto' : 'Activar'}</b>
       <span>${esc(x.category)} › ${esc(x.name)}</span><span class="muted">${x.by === 'manual' ? 'a mano' : 'automático'}${x.simulated ? ' · simulado' : ''}</span></div>`).join('')
     : '<p class="muted">No hay cambios pendientes.</p>';
   const evs = (cfg.events || []).slice(-40).reverse();

@@ -40410,7 +40410,166 @@ RESULTADOS:
             } catch (e) { console.warn('PedidosYa: evento no subido', e); }
         }
 
+        // ---- Publicar productos nuevos (kioscos/peyaDrafts) ----
+        let drafts = {}, draftsListener = null, pubCat = null, draftUpdateHook = null;
+        async function startDraftsListener() {
+            if (draftsListener || !window.db) return;
+            try {
+                const { doc, onSnapshot } = await import(FS);
+                draftsListener = onSnapshot(doc(window.db, 'kioscos', 'peyaDrafts'), (snap) => {
+                    drafts = (snap.exists() && snap.data().drafts) || {};
+                    if (currentSection === 'peya' && tab === 'publicar') render();
+                }, () => {});
+            } catch (_) {}
+        }
+        async function draftUpdate(fields) {
+            if (draftUpdateHook) return draftUpdateHook(fields);
+            try {
+                const { doc, updateDoc } = await import(FS);
+                await updateDoc(doc(window.db, 'kioscos', 'peyaDrafts'), Object.assign({ updatedAt: Date.now() }, fields));
+            } catch (e) { showNotification('⚠️ No se pudo guardar (' + (e.code || e.message) + ')', 'warning', 6000); }
+        }
+        function draftPrice(d) { return suggestedPrice({ recipe: [{ productId: d.productId, qty: 1 }] }); }
+        function portalCategories() { return Array.from(new Set(Object.values(cfg.listings || {}).filter(l => !l.missing).map(l => l.category))); }
+        function draftPhoto(d) { return d.photoRef ? (d._photoThumb || '') : (d.photoUrl || ''); }
+        function renderPublish() {
+            startDraftsListener();
+            const all = Object.values(drafts);
+            if (!all.length) return '<div class="bg-white rounded-2xl p-6 text-gray-600">Todavía no hay artículos preparados para publicar. Pedíselos a Claude.</div>';
+            const cats = Array.from(new Set(all.map(d => d.category))).sort();
+            if (!pubCat || !cats.includes(pubCat)) pubCat = cats[0];
+            const pcats = portalCategories();
+            const count = (st) => all.filter(d => d.status === st).length;
+            const list = all.filter(d => d.category === pubCat && d.status !== 'descartado').sort((a, b) => (a.status === 'borrador' ? 0 : 1) - (b.status === 'borrador' ? 0 : 1) || a.name.localeCompare(b.name));
+            const ready = list.filter(d => d.status === 'borrador' && (d.photoUrl || d.photoRef) && draftPrice(d) > 0);
+            const card = d => {
+                const prod = productById(d.productId);
+                const price = d.status === 'borrador' || d.status === 'error' ? draftPrice(d) : (d.price || draftPrice(d));
+                const ph = d.photoRef ? '' : (d.photoUrl || '');
+                const nOpt = (d.photoOptions || []).length;
+                const st = d.status === 'cola' ? '<span class="text-blue-700 font-semibold">⏳ En cola: la extensión lo está creando…</span>'
+                    : d.status === 'publicado' ? '<span class="text-green-700 font-semibold">✅ Publicado · PedidosYa lo revisa y lo activa</span>'
+                    : d.status === 'existe' ? '<span class="text-gray-600">Ya existe en PedidosYa con ese nombre: enlazalo desde Catálogo</span>'
+                    : d.status === 'error' ? '<span class="text-red-600">⚠️ ' + esc(d.error || 'falló') + '</span>' : '';
+                const editable = d.status === 'borrador' || d.status === 'error';
+                return `<div class="px-4 py-3 border-t flex gap-3 flex-wrap items-start">
+                    <button onclick="peyaUI.draftPhotos('${d.id}')" class="shrink-0 relative" title="Elegir foto" ${editable ? '' : 'disabled'}>
+                        ${d.photoRef ? '<div class="w-20 h-16 rounded-lg bg-emerald-50 border border-emerald-300 flex items-center justify-center text-[10px] text-emerald-700 font-bold text-center">📷 Tu foto</div>'
+                          : ph ? `<img src="${esc(ph)}" referrerpolicy="no-referrer" class="w-20 h-16 rounded-lg object-contain bg-white border">`
+                          : '<div class="w-20 h-16 rounded-lg bg-red-50 border border-red-200 flex items-center justify-center text-[10px] text-red-600 font-bold">sin foto</div>'}
+                        ${nOpt > 1 ? `<span class="absolute -top-1 -right-1 bg-orange-500 text-white text-[10px] font-bold rounded-full px-1.5">${nOpt}</span>` : ''}</button>
+                    <div class="flex-1 min-w-[240px] space-y-1">
+                        ${editable ? `<input value="${esc(d.name)}" onchange="peyaUI.draftSet('${d.id}','name',this.value)" class="w-full border rounded-lg px-2 py-1 text-sm font-semibold">
+                            <input value="${esc(d.description)}" onchange="peyaUI.draftSet('${d.id}','description',this.value)" class="w-full border rounded-lg px-2 py-1 text-xs text-gray-600" placeholder="Descripción (obligatoria)">`
+                          : `<div class="font-semibold text-gray-800">${esc(d.name)}</div><div class="text-xs text-gray-500">${esc(d.description)}</div>`}
+                        <div class="text-xs text-gray-600">PedidosYa <b>$${formatMoney(price)}</b> · en el local $${formatMoney(prod ? prod.salePrice : 0)} · stock ${prod ? fmtQty(stockOf(prod.id)) : '?'}${pcats.includes(d.category) ? '' : ' · <span class="text-orange-700">categoría nueva: se crea "' + esc(d.category) + '"</span>'}</div>
+                        <div class="text-xs">${st}</div>
+                    </div>
+                    <div class="flex flex-col gap-1 items-end">
+                        ${editable ? `<button onclick="peyaUI.publishDraft('${d.id}')" class="px-3 py-1.5 rounded-lg bg-[#fa0050] text-white text-sm font-bold">${d.status === 'error' ? 'Reintentar' : 'Publicar'}</button>
+                            <label class="text-xs text-emerald-700 underline cursor-pointer">📷 Sacar foto<input type="file" accept="image/*" capture="environment" class="hidden" onchange="peyaUI.draftOwnPhoto('${d.id}', this)"></label>
+                            <button onclick="peyaUI.draftSet('${d.id}','status','descartado')" class="text-xs text-gray-400 underline">No publicar</button>`
+                          : d.status === 'cola' ? `<button onclick="peyaUI.draftSet('${d.id}','status','borrador')" class="text-xs text-gray-500 underline">cancelar</button>` : ''}
+                    </div></div>`;
+            };
+            return `<div class="bg-white rounded-2xl shadow-sm overflow-hidden">
+                <div class="p-4 space-y-2">
+                    <p class="text-sm text-gray-700">Revisá cada artículo: el nombre, la descripción y la foto (tocala para elegir otra o sacá una con el celu). El precio es el del local con la comisión. Al tocar <b>Publicar</b> la extensión lo crea en PedidosYa de a uno (hasta 20 por hora) y queda <b>enlazado</b>: descuenta stock, se pausa sin stock y sigue los precios.</p>
+                    <p class="text-xs text-gray-500">Para publicar: ${count('borrador')} · en cola: ${count('cola')} · publicados: ${count('publicado')}${count('error') ? ' · con error: ' + count('error') : ''}</p>
+                    <p class="text-[11px] text-gray-400">Las fotos de los supermercados son de las marcas o del súper: usarlas es decisión tuya.</p>
+                    <div class="flex gap-2 flex-wrap">${cats.map(c => `<button onclick="peyaUI.pubCat('${esc(c)}')" class="px-3 py-1 rounded-full text-xs font-semibold ${c === pubCat ? 'bg-gray-800 text-white' : 'bg-gray-100 text-gray-700'}">${esc(c)} (${all.filter(d => d.category === c && d.status === 'borrador').length})</button>`).join('')}</div>
+                    ${ready.length ? `<button onclick="peyaUI.publishAll()" class="px-3 py-1.5 rounded-lg bg-gray-800 text-white text-sm font-bold">Publicar los ${ready.length} de ${esc(pubCat)} que tienen foto</button>` : ''}
+                </div>
+                ${list.map(card).join('')}
+            </div>`;
+        }
+        function draftPhotos(id) {
+            const d = drafts[id]; if (!d) return;
+            closePhotoPicker();
+            const opts = (d.photoOptions || []).filter(o => o && /^https:\/\//.test(o.url || ''));
+            const box = document.createElement('div');
+            box.id = 'peya-photo-picker';
+            box.className = 'fixed inset-0 z-[9999] bg-black/60 flex items-start justify-center overflow-y-auto p-4';
+            box.onclick = e => { if (e.target === box) closePhotoPicker(); };
+            box.innerHTML = `<div class="bg-gray-50 rounded-2xl w-full max-w-4xl p-5 mt-6">
+                <div class="flex items-center justify-between mb-2"><h3 class="text-lg font-bold">📷 Foto para "${esc(d.name)}"</h3><button onclick="peyaUI.closePhotoPicker()" class="text-2xl text-gray-500 px-2">×</button></div>
+                <p class="text-xs text-gray-500 mb-3">Tocá la que querés usar. Si ninguna es el producto, cerrá y tocá "📷 Sacar foto".</p>
+                ${opts.length ? '<div class="grid grid-cols-2 sm:grid-cols-3 gap-3">' + opts.map((o, i) => `<button onclick="peyaUI.draftChoose('${d.id}', ${i})" class="text-left bg-white rounded-xl border-2 ${o.url === d.photoUrl && !d.photoRef ? 'border-orange-500' : 'border-gray-200'} hover:border-orange-500 overflow-hidden">
+                    <img src="${esc(o.url)}" loading="lazy" referrerpolicy="no-referrer" class="w-full aspect-[4/3] object-contain bg-white">
+                    <div class="p-2 text-xs"><div class="font-semibold text-gray-700">${esc(o.note || 'Opción ' + (i + 1))}</div><div class="text-gray-400">${esc(o.credit || '')}</div></div></button>`).join('') + '</div>'
+                  : '<p class="text-sm text-gray-600">No encontré fotos por código de barras. Sacale una con el celu.</p>'}
+                <div class="mt-4 flex gap-2 items-center"><input id="peya-photo-url" placeholder="…o pegá la dirección (https://…) de una foto" class="flex-1 border rounded-lg px-3 py-2 text-sm">
+                    <button onclick="peyaUI.draftChooseUrl('${d.id}')" class="px-3 py-2 rounded-lg bg-gray-700 text-white text-sm">Usar esta</button></div></div>`;
+            document.body.appendChild(box);
+        }
+        async function draftChoose(id, i) {
+            const d = drafts[id]; const o = d && (d.photoOptions || []).filter(x => x && /^https:\/\//.test(x.url || ''))[i];
+            if (!o) return;
+            await draftUpdate({ ['drafts.' + id + '.photoUrl']: o.url, ['drafts.' + id + '.photoRef']: null });
+            closePhotoPicker();
+        }
+        async function draftChooseUrl(id) {
+            const v = ((document.getElementById('peya-photo-url') || {}).value || '').trim();
+            if (!/^https:\/\//.test(v)) { showNotification('La dirección tiene que empezar con https://', 'warning'); return; }
+            await draftUpdate({ ['drafts.' + id + '.photoUrl']: v, ['drafts.' + id + '.photoRef']: null });
+            closePhotoPicker();
+        }
+        // Foto sacada con el celu: se achica a 1200x900 (4:3) y se guarda aparte (kioscos/peyaPhoto_<id>)
+        async function draftOwnPhoto(id, input) {
+            const f = input && input.files && input.files[0];
+            if (!f) return;
+            try {
+                const url = URL.createObjectURL(f);
+                const img = await new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = () => rej(new Error('no es una imagen')); im.src = url; });
+                const iw = img.naturalWidth, ih = img.naturalHeight;
+                let sw = iw, sh = Math.round(iw * 3 / 4); if (sh > ih) { sh = ih; sw = Math.round(ih * 4 / 3); }
+                const c = document.createElement('canvas'); c.width = 1200; c.height = 900;
+                const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, 1200, 900); g.drawImage(img, (iw - sw) / 2, (ih - sh) / 2, sw, sh, 0, 0, 1200, 900);
+                let q = 0.85, dataUrl = c.toDataURL('image/jpeg', q);
+                while (dataUrl.length > 700000 && q > 0.4) { q -= 0.1; dataUrl = c.toDataURL('image/jpeg', q); }
+                URL.revokeObjectURL(url);
+                const { doc, setDoc } = await import(FS);
+                const ref = 'peyaPhoto_' + String(id).replace(/[^\w-]/g, '_');
+                await setDoc(doc(window.db, 'kioscos', ref), { dataUrl, at: Date.now() });
+                await draftUpdate({ ['drafts.' + id + '.photoRef']: ref });
+                showNotification('📷 Foto guardada para "' + (drafts[id] ? drafts[id].name : '') + '"', 'success');
+            } catch (e) { showNotification('No se pudo usar esa foto: ' + e.message, 'error'); }
+        }
+        async function draftSet(id, key, value) {
+            if (!drafts[id]) return;
+            if ((key === 'name' || key === 'description') && !String(value).trim()) { showNotification('No puede quedar vacío', 'warning'); render(); return; }
+            await draftUpdate({ ['drafts.' + id + '.' + key]: typeof value === 'string' && key !== 'status' ? value.trim() : value });
+        }
+        function publishFields(d) {
+            const price = draftPrice(d);
+            return { ['drafts.' + d.id + '.status']: 'cola', ['drafts.' + d.id + '.requestedAt']: Date.now() + Math.floor(Math.random() * 1000), ['drafts.' + d.id + '.price']: price,
+                ['drafts.' + d.id + '.createCategory']: !portalCategories().includes(d.category), ['drafts.' + d.id + '.error']: null };
+        }
+        function draftProblem(d) {
+            if (!(d.photoUrl || d.photoRef)) return 'no tiene foto';
+            if (!(draftPrice(d) > 0)) return 'no tiene precio en el local';
+            if (!String(d.description || '').trim()) return 'no tiene descripción';
+            return null;
+        }
+        async function publishDraft(id) {
+            const d = drafts[id]; if (!d) return;
+            const pr = draftProblem(d); if (pr) { showNotification('"' + d.name + '" ' + pr, 'warning'); return; }
+            if (!(await showConfirmModal('¿Publicar "' + d.name + '" en PedidosYa a $' + formatMoney(draftPrice(d)) + ' en "' + d.category + '"?' + (portalCategories().includes(d.category) ? '' : '\n\nSe crea la categoría "' + d.category + '".') + '\n\nQueda enlazado a tu artículo y PedidosYa lo revisa antes de mostrarlo.'))) return;
+            if (!extOn()) showNotification('Ojo: la extensión no está conectada. Queda en cola hasta que abras la página puente.', 'warning', 7000);
+            await draftUpdate(publishFields(d));
+        }
+        async function publishAll() {
+            const ready = Object.values(drafts).filter(d => d.category === pubCat && d.status === 'borrador' && !draftProblem(d));
+            if (!ready.length) return;
+            if (!(await showConfirmModal('¿Publicar ' + ready.length + ' artículos de "' + pubCat + '" en PedidosYa?\n\nLa extensión los crea de a uno (hasta 20 por hora), cada uno con su foto, el precio con la comisión y enlazado a tu artículo.'))) return;
+            const f = {}; let t = Date.now();
+            ready.forEach(d => Object.assign(f, publishFields(d), { ['drafts.' + d.id + '.requestedAt']: t++ }));
+            await draftUpdate(f);
+            showNotification('📦 ' + ready.length + ' artículos en cola para PedidosYa', 'success');
+        }
+
         async function startListener() {
+            startDraftsListener();
             if (listener) return;
             if (!window.db) { setTimeout(startListener, 3000); return; }
             try {
@@ -41446,7 +41605,7 @@ RESULTADOS:
             const root = document.getElementById('peya');
             if (!root) return;
             const s = cfg.settings;
-            const tabs = [['catalogo', 'Catálogo'], ['pedido', 'Cargar pedido'], ['metricas', 'Cobros y ganancias'], ['movimientos', 'Movimientos']];
+            const tabs = [['catalogo', 'Catálogo'], ['publicar', 'Publicar productos'], ['pedido', 'Cargar pedido'], ['metricas', 'Cobros y ganancias'], ['movimientos', 'Movimientos']];
             root.innerHTML = `
                 <div class="bg-white rounded-2xl shadow-sm p-4 flex flex-wrap items-center gap-3">
                     <span class="px-3 py-1 rounded-full text-sm font-bold ${extOn() ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}">
@@ -41470,6 +41629,7 @@ RESULTADOS:
             if (tab === 'catalogo') body.innerHTML = renderCatalog();
             else if (tab === 'pedido') body.innerHTML = renderOrder();
             else if (tab === 'metricas') body.innerHTML = renderCobros();
+            else if (tab === 'publicar') body.innerHTML = renderPublish();
             else body.innerHTML = renderMovementsBasic();
             if (editing) renderEditor();
         }
@@ -41920,6 +42080,7 @@ RESULTADOS:
             addManual, submitOrder, voidOrder, orderLine, orderForm: setOrderForm,
             editSet, fillFrom, requestPrice: (id) => requestPrice(id), cancelPrice, updateAllPrices, setPriceSetting,
             photoPicker, closePhotoPicker, choosePhoto, choosePhotoUrl, cancelPhoto,
+            draftPhotos, draftChoose, draftChooseUrl, draftOwnPhoto, draftSet, publishDraft, publishAll, pubCat(c) { pubCat = c; render(); },
             fetchPortal() {
                 if (!extOn()) { showNotification('La extensión no está conectada (abrí la página puente en Chrome con el portal)', 'warning', 7000); return; }
                 // La página puente escucha este pedido y le dice a la extensión que lea el portal
@@ -41929,6 +42090,7 @@ RESULTADOS:
             render
         };
         // Para las pruebas
+        window.__peyaTestDrafts = (d, upd) => { drafts = d; if (upd) draftUpdateHook = upd; };
         window.peyaCore = { peyaListingId, peyaEvaluate, peyaPlan, peyaStatus, peyaOrderNeeds, peyaShortfalls, peyaCommissionPct, peyaAllocate, peyaExpandRecipe, peyaLineRecipe, peyaCanMake, peyaSuggestPrice, peyaNet, peyaPromoOff, peyaPromoActive };
 
         window.addEventListener('load', () => { startListener(); });

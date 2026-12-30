@@ -10,7 +10,8 @@ let puente = null;             // puerto con la página puente
 let queue = [];                // última cola recibida
 let mode = 'simulacion';
 let priceMode = 'simulacion';  // los precios tienen su propio modo
-const isReal = x => (x.action === 'price' ? priceMode : mode) === 'real';
+// Las fotos las pide la persona tocando una foto en Kiosco Pro: se suben de verdad (no hay simulación)
+const isReal = x => x.action === 'photo' || (x.action === 'price' ? priceMode : mode) === 'real';
 let busy = false;
 let lastAction = 0;
 const done = new Set();        // órdenes ya resueltas en esta sesión (listingId:pendingAt)
@@ -180,10 +181,10 @@ async function process() {
       const doneKey = item.action + item.listingId + ':' + item.pendingAt;
       if (isReal(item)) {
         // Modo real: mismo mecanismo que la prueba a mano (un producto, 10 s entre cambios, 20 por hora, verificación)
-        const r = await exclusive(() => applyOne(item), (item.action === 'price' ? 'precio de ' : item.action === 'pause' ? 'pausar ' : 'activar ') + '"' + item.name + '"');
+        const r = await exclusive(() => applyOne(item), (item.action === 'price' ? 'precio de ' : item.action === 'photo' ? 'foto de ' : item.action === 'pause' ? 'pausar ' : 'activar ') + '"' + item.name + '"');
         if (r.retryLater) { status(r.detail + ' · queda pendiente'); break; }
         done.add(doneKey); // no se reintenta: si falló, queda en Error
-        send({ type: 'result', action: item.action, listingId: item.listingId, pendingAt: item.pendingAt, simulated: false, ok: r.ok, state: r.state || null, price: r.price || null, detail: r.detail });
+        send({ type: 'result', action: item.action, listingId: item.listingId, pendingAt: item.pendingAt, simulated: false, ok: r.ok, state: r.state || null, price: r.price || null, photo: r.photo, photoUrl: r.photoUrl || null, detail: r.detail });
         if (!r.ok) alertPuente('"' + item.category + ' › ' + item.name + '": ' + r.detail, { name: item.name, category: item.category });
         continue;
       }
@@ -268,6 +269,38 @@ async function applyPrice(tab, m) {
   return { ok: true, detail: 'Precio cambiado a $' + want + ' y verificado en el portal', price: want };
 }
 
+// Sube la foto elegida en Kiosco Pro a UN producto y lo verifica volviendo a Menú.
+async function applyPhoto(tab, m) {
+  if (!/^https:\/\//.test(m.url || '')) return { ok: false, detail: 'La foto no tiene una dirección válida' };
+  status('Bajando la foto para "' + m.name + '"…');
+  let dataUrl;
+  try {
+    const res = await fetch(m.url, { credentials: 'omit' });
+    if (!res.ok) return { ok: false, detail: 'No pude bajar la foto (' + res.status + ')' };
+    const blob = await res.blob();
+    if (!/^image\//.test(blob.type)) return { ok: false, detail: 'La dirección no es una imagen' };
+    if (blob.size > 15 * 1024 * 1024) return { ok: false, detail: 'La foto pesa demasiado' };
+    const buf = new Uint8Array(await blob.arrayBuffer());
+    let bin = ''; for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+    dataUrl = 'data:' + blob.type + ';base64,' + btoa(bin);
+  } catch (e) { return { ok: false, detail: 'No pude bajar la foto: ' + e.message }; }
+  status('Subiendo la foto de "' + m.name + '" al portal…');
+  const r = await ask(tab.id, { type: 'setPhoto', category: m.category, name: m.name, dataUrl, filename: (m.url.split('/').pop() || 'foto').split('?')[0] }, 180000);
+  if (!r.ok) {
+    if (r.structure) reportUnknown({ type: 'uiUnknown', sig: 'foto:' + m.name + ':' + Date.now(), what: 'No pude subir la foto de "' + m.name + '": ' + r.error, level: 'error', page: 'menú', text: r.structure });
+    return { ok: false, detail: r.error || 'falló' };
+  }
+  await chrome.storage.local.set({ changes: (await changeLog()).concat(Date.now()) });
+  status('Foto subida. Volviendo a Menú para verificar…');
+  try { await chrome.tabs.update(tab.id, { url: MENU_URL }); } catch (_) { await chrome.tabs.reload(tab.id); }
+  await waitTabComplete(tab.id, 30000);
+  await new Promise(r2 => setTimeout(r2, 4000));
+  let v = await ask(tab.id, { type: 'locate', category: m.category, name: m.name }, 60000);
+  if (!v.ok) { await new Promise(r2 => setTimeout(r2, 4000)); v = await ask(tab.id, { type: 'locate', category: m.category, name: m.name }, 60000); }
+  if (!v.ok) return { ok: true, detail: 'Foto subida (PedidosYa la revisa y la publica en unos minutos). No pude volver a leerla: ' + v.error };
+  return { ok: true, photo: !!v.photo, photoUrl: v.photoUrl || null, detail: v.photo ? 'Foto subida y visible en el portal (PedidosYa la revisa y la publica en unos minutos)' : 'Foto subida; PedidosYa la muestra "en revisión" y la publica en unos minutos' };
+}
+
 // Cambia UN producto en el portal y lo verifica recargando. Devuelve { ok, detail, state, retryLater }.
 async function applyOne(m) {
   const done = (ok, detail, state) => ({ ok, detail, state: state || null });
@@ -283,6 +316,7 @@ async function applyOne(m) {
     const tab = await portalTab();
     if (!tab) return later('No encontré la pestaña del portal abierta');
     if (m.action === 'price') return await applyPrice(tab, m);
+    if (m.action === 'photo') return await applyPhoto(tab, m);
     const verbo = m.action === 'pause' ? 'Pausando' : 'Activando';
     status(verbo + ' "' + m.name + '" en ' + m.category + '…');
     const r = await ask(tab.id, { type: 'apply', category: m.category, name: m.name, action: m.action }, 60000);

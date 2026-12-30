@@ -268,7 +268,7 @@
     const found = prods.filter(p => p.name === clean(name));
     if (!found.length) return { ok: false, error: 'No encontré "' + name + '" dentro de "' + category + '"' };
     if (found.length > 1) return { ok: false, error: '"' + name + '" aparece más de una vez en "' + category + '"' };
-    return { ok: true, active: found[0].active, price: found[0].price, layout, _item: found[0] };
+    return { ok: true, active: found[0].active, price: found[0].price, photo: found[0].photo, photoUrl: found[0].photoUrl, layout, _item: found[0] };
   }
 
   // ---------- ETAPA 4: cambiar UN producto (solo el interruptor y su ventana) ----------
@@ -487,6 +487,84 @@
     return { ok: true, clicked: true };
   }
 
+  // ---------- FOTOS: subir la foto de UN producto (pedido a mano desde Kiosco Pro) ----------
+  // Cómo (grabado el 29/12): Editar producto → el campo de archivo oculto recibe la foto (sin abrir el
+  // explorador) → panel "Editar foto" (recorte) → su Confirmar → "Subiendo ..." → Confirmar de Editar producto.
+  // Nunca toca "Eliminar producto" ni otros campos. Si algo no coincide, cancela y avisa.
+  function drawerTitled(title) {
+    return deepAll('[data-testid=ReusableDrawerHeader-title]').filter(h => visible(h) && clean(h.textContent) === title)
+      .map(h => h.closest('.MuiPaper-root') || h.closest('.MuiDrawer-root')).filter(Boolean)[0] || null;
+  }
+  async function photoFile(dataUrl, filename) {
+    const img = await new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = () => rej(new Error('No pude abrir la foto')); im.src = dataUrl; });
+    // Recorte al centro en 4:3 (el formato del portal: 720x540), así el recorte de PedidosYa toma la foto entera
+    const iw = img.naturalWidth, ih = img.naturalHeight;
+    let sw = iw, sh = Math.round(iw * 3 / 4);
+    if (sh > ih) { sh = ih; sw = Math.round(ih * 4 / 3); }
+    const sx = Math.round((iw - sw) / 2), sy = Math.round((ih - sh) / 2);
+    const w = Math.min(1600, Math.max(720, sw)), h = Math.round(w * 3 / 4);   // al menos 720x540 (si es más chica, se agranda)
+    const c = document.createElement('canvas'); c.width = w; c.height = h;
+    const g = c.getContext('2d'); g.imageSmoothingQuality = 'high'; g.fillStyle = '#fff'; g.fillRect(0, 0, w, h); g.drawImage(img, sx, sy, sw, sh, 0, 0, w, h);
+    const blob = await new Promise(res => c.toBlob(res, 'image/jpeg', 0.92));
+    return { file: new File([blob], (filename || 'foto').replace(/[^\w.-]+/g, '_').replace(/\.\w+$/, '') + '.jpg', { type: 'image/jpeg' }), w, h };
+  }
+  async function setPhoto(category, name, dataUrl, filename) {
+    await dismissNags();
+    if (dialogs().length) return { ok: false, error: 'Hay una ventana abierta en el portal: cerrala a mano antes.' };
+    let pf;
+    try { pf = await photoFile(dataUrl, filename); } catch (e) { return { ok: false, error: e.message }; }
+    const r = await locate(category, name);
+    if (!r.ok) return r;
+    const it = r._item;
+    const { root, url0 } = await openEditorFor(it);
+    if (!root) return { ok: false, error: 'No se abrió la edición de "' + name + '".' };
+    await sleep(800);
+    const fail = async (msg) => {
+      const st = shortStructure(document.body);
+      const crop = drawerTitled('Editar foto');
+      if (crop) { const c = deepOne('[data-testid=drawer-cancel-btn]', crop); if (c) { c.click(); await sleep(800); } }
+      await closeEditor(root, url0);
+      return { ok: false, error: msg + ' No guardé nada.', structure: st };
+    };
+    const edit = drawerTitled('Editar producto');
+    if (!edit) return fail('No apareció el panel "Editar producto".');
+    if (!Array.from(deepAll('input', edit)).some(i => clean(i.value) === clean(name)) && !clean(textLines(edit, true).join(' ')).includes(clean(name)))
+      return fail('El panel que se abrió no es de "' + name + '".');
+    if (!exactIn(edit, 'Cargar foto del producto', 'button, [role=button]').length && !deepAll('input[type=file]', edit).length)
+      return fail('No encontré "Cargar foto del producto" en el panel.');
+    const files = deepAll('input[type=file]').filter(i => edit.contains(i) || !dialogs().some(d => d !== edit && d.contains(i)));
+    const inEdit = files.filter(i => edit.contains(i));
+    const input = inEdit.length === 1 ? inEdit[0] : (files.length === 1 ? files[0] : null);
+    if (!input) return fail(files.length ? 'Hay ' + files.length + ' campos de foto: no sé cuál es.' : 'No encontré el campo de la foto.');
+    const dt = new DataTransfer(); dt.items.add(pf.file);
+    input.files = dt.files;                         // como si la eligieras en el explorador, sin abrirlo
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    const crop = await waitFor(() => drawerTitled('Editar foto'), 15000);
+    if (!crop) return fail('Puse la foto pero no apareció "Editar foto".');
+    await sleep(1500);
+    const ok1 = deepAll('[data-testid=drawer-confirm-btn]', crop).filter(visible);
+    if (ok1.length !== 1 || ok1[0].disabled) return fail('No encontré el Confirmar de "Editar foto".');
+    ok1[0].click();                                 // Confirmar del recorte (sin mover nada)
+    const back = await waitFor(() => !drawerTitled('Editar foto') ? true : null, 10000);
+    if (!back) return fail('"Editar foto" no se cerró.');
+    await sleep(800);
+    const up = await waitFor(() => /subiendo/i.test(textLines(edit, true).join(' ')) ? null : true, 90000);
+    if (!up) return fail('La foto quedó "Subiendo ..." más de 90 segundos.');
+    await sleep(1000);
+    if (/error|no se pudo|inv[aá]lid/i.test(textLines(edit, true).join(' ').replace(/Ingresar el nombre[^]*?$/, '')) && !edit.querySelector('img'))
+      return fail('PedidosYa mostró un error con la foto.');
+    const saves = deepAll('[data-testid=drawer-confirm-btn]', edit).filter(visible);
+    if (saves.length !== 1) return fail('No encontré un solo Confirmar en "Editar producto".');
+    if (saves[0].disabled || saves[0].getAttribute('aria-disabled') === 'true') return fail('El Confirmar de "Editar producto" está deshabilitado.');
+    saves[0].click();                               // Confirmar del producto
+    const closed = await waitFor(() => (!edit.isConnected || !visible(edit)) ? true : null, 15000);
+    if (!closed) return fail('Toqué Confirmar pero "Editar producto" no se cerró.');
+    await sleep(1500);
+    if (location.href !== url0) { history.back(); await sleep(1500); }
+    return { ok: true, w: pf.w, h: pf.h };
+  }
+
   // Abre la edición, copia su estructura (sin guardar) y la cierra
   async function priceDiag(category, name) {
     await dismissNags();
@@ -572,6 +650,7 @@
     const job = msg.type === 'readAll' ? readAll() : msg.type === 'locate' ? locate(msg.category, msg.name).then(x => { delete x._item; return x; })
       : msg.type === 'apply' ? apply(msg.category, msg.name, msg.action)
       : msg.type === 'setPrice' ? setPrice(msg.category, msg.name, msg.price).then(x => { if (x && x.structure) { x.error += ' (Lo que vi: usá "Diagnóstico de precio" en la página puente.)'; delete x.structure; } delete x._item; return x; })
+      : msg.type === 'setPhoto' ? setPhoto(msg.category, msg.name, msg.dataUrl, msg.filename).then(x => { if (x && x.structure) { x.error += ' (Guardé cómo se veía la pantalla.)'; } delete x._item; return x; })
       : msg.type === 'priceDiag' ? priceDiag(msg.category, msg.name).then(x => { delete x._item; return x; })
       : Promise.resolve({ ok: false, error: 'orden desconocida' });
     job.then(r => reply(r), e => reply({ ok: false, error: 'Error leyendo el portal: ' + (e && e.message) })).finally(() => { busy = false; });
@@ -579,5 +658,5 @@
   });
 
   // Para pruebas locales
-  window.__peyaPortal = { readAll, locate, diag, categoryCandidates, apply, setPrice, priceDiag };
+  window.__peyaPortal = { readAll, locate, diag, categoryCandidates, apply, setPrice, priceDiag, setPhoto };
 })();

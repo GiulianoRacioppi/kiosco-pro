@@ -183,7 +183,11 @@ function queue() {
     .concat(Object.values(cfg.listings || {}).filter(l => l.pricePending && l.linked && !l.missing)
       .sort((a, b) => a.pricePending.at - b.pricePending.at)
       .map(l => ({ listingId: l.id, category: l.category, name: l.name, action: 'price', price: l.pricePending.price, from: l.price, by: l.pricePending.by,
-        pendingAt: l.pricePending.at, simulated: !!(l.priceSimulated && l.priceSimulated.at === l.pricePending.at) })));
+        pendingAt: l.pricePending.at, simulated: !!(l.priceSimulated && l.priceSimulated.at === l.pricePending.at) })))
+    // Fotos: las pide la persona tocando una foto en Kiosco Pro (no hace falta que esté enlazada)
+    .concat(Object.values(cfg.listings || {}).filter(l => l.photoPending && l.photoPending.url && !l.missing && Date.now() - l.photoPending.at < 6 * 3600000)
+      .sort((a, b) => a.photoPending.at - b.photoPending.at)
+      .map(l => ({ listingId: l.id, category: l.category, name: l.name, action: 'photo', url: l.photoPending.url, by: l.photoPending.by, pendingAt: l.photoPending.at })));
 }
 function sendQueue() {
   if (!cfg) return;
@@ -225,6 +229,7 @@ toExt({ type: 'ping' });
 // Resultado de una orden (simulada o real)
 async function onResult(r) {
   if (r.action === 'price') return onPriceResult(r);
+  if (r.action === 'photo') return onPhotoResult(r);
   const l = cfg && cfg.listings && cfg.listings[r.listingId];
   if (!l || !l.pending || l.pending.at !== r.pendingAt) return; // ya no es la orden vigente
   if (r.simulated) {
@@ -270,6 +275,21 @@ async function onPriceResult(r) {
   await update(f);
   await addEvent({ type: 'price', listingId: l.id, name: l.name, category: l.category, by: l.pricePending.by, result: r.ok ? 'ok' : 'error', detail: r.detail || '' });
   if (!r.ok) showAlert('No se pudo cambiar el precio de "' + l.name + '": ' + (r.detail || ''));
+}
+
+// Resultado de subir una foto. Si falla, no se reintenta solo.
+async function onPhotoResult(r) {
+  const l = cfg && cfg.listings && cfg.listings[r.listingId];
+  if (!l || !l.photoPending || l.photoPending.at !== r.pendingAt) return;
+  const P = 'listings.' + l.id + '.';
+  const f = { [P + 'photoPending']: null };
+  if (r.ok) {
+    f[P + 'photoError'] = null; f[P + 'photo'] = true; f[P + 'photoSetAt'] = Date.now(); f[P + 'photoChosen'] = l.photoPending.url;
+    if (r.photoUrl) f[P + 'photoUrl'] = r.photoUrl;
+  } else f[P + 'photoError'] = r.detail || 'El portal no confirmó la foto';
+  await update(f);
+  await addEvent({ type: 'foto', listingId: l.id, name: l.name, category: l.category, by: l.photoPending.by || 'manual', result: r.ok ? 'ok' : 'error', detail: r.detail || '' });
+  if (!r.ok) showAlert('No se pudo subir la foto de "' + l.name + '": ' + (r.detail || ''));
 }
 
 // Lista leída del portal: nuevas o renombradas quedan "sin enlazar"; las que no
@@ -432,7 +452,7 @@ function render() {
   $('st-mode').className = 'pill ' + (mode === 'real' ? 'bad' : 'warn');
   const q = queue();
   $('q-count').textContent = q.length ? '(' + q.length + ')' : '';
-  $('queue').innerHTML = q.length ? q.map(x => `<div class="row"><b>${x.action === 'pause' ? 'Pausar' : x.action === 'price' ? 'Precio $' + x.price : 'Activar'}</b>
+  $('queue').innerHTML = q.length ? q.map(x => `<div class="row"><b>${x.action === 'pause' ? 'Pausar' : x.action === 'price' ? 'Precio $' + x.price : x.action === 'photo' ? 'Subir foto' : 'Activar'}</b>
       <span>${esc(x.category)} › ${esc(x.name)}</span><span class="muted">${x.by === 'manual' ? 'a mano' : 'automático'}${x.simulated ? ' · simulado' : ''}</span></div>`).join('')
     : '<p class="muted">No hay cambios pendientes.</p>';
   const evs = (cfg.events || []).slice(-40).reverse();

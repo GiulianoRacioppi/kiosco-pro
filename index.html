@@ -40394,6 +40394,59 @@ RESULTADOS:
             render();
         }
 
+        // ---- Fotos: galería para elegir y subir a PedidosYa (la extensión la sube sin abrir el explorador) ----
+        function photoPicker(id) {
+            const l = cfg.listings[id];
+            if (!l) return;
+            closePhotoPicker();
+            const opts = (l.photoOptions || []).filter(o => o && /^https:\/\//.test(o.url || ''));
+            const cur = l.photoUrl ? `<div class="mb-3 text-sm text-gray-600 flex items-center gap-2"><img src="${esc(l.photoUrl)}" referrerpolicy="no-referrer" class="w-16 h-12 object-cover rounded border"> Foto actual en PedidosYa</div>` : (l.photo === false ? '<div class="mb-3 text-sm text-red-600 font-semibold">Hoy no tiene foto en PedidosYa.</div>' : '');
+            const cards = opts.map((o, i) => `<button onclick="peyaUI.choosePhoto('${l.id}', ${i})" class="text-left bg-white rounded-xl border-2 border-gray-200 hover:border-orange-500 focus:border-orange-500 overflow-hidden shadow-sm">
+                    <img src="${esc(o.thumb || o.url)}" loading="lazy" referrerpolicy="no-referrer" class="w-full aspect-[4/3] object-cover bg-gray-100">
+                    <div class="p-2 text-xs"><div class="font-semibold ${o.best ? 'text-orange-700' : 'text-gray-700'}">${o.best ? '⭐ ' : ''}Opción ${i + 1}</div>${o.note ? `<div class="text-gray-600">${esc(o.note)}</div>` : ''}${o.credit ? `<div class="text-gray-400 mt-0.5">${esc(o.credit)}</div>` : ''}</div></button>`).join('');
+            const box = document.createElement('div');
+            box.id = 'peya-photo-picker';
+            box.className = 'fixed inset-0 z-[9999] bg-black/60 flex items-start justify-center overflow-y-auto p-4';
+            box.onclick = e => { if (e.target === box) closePhotoPicker(); };
+            box.innerHTML = `<div class="bg-gray-50 rounded-2xl w-full max-w-4xl p-5 mt-6">
+                <div class="flex items-center justify-between mb-2"><h3 class="text-lg font-bold">📷 Foto para "${esc(l.name)}"</h3><button onclick="peyaUI.closePhotoPicker()" class="text-2xl text-gray-500 px-2">×</button></div>
+                <p class="text-xs text-gray-500 mb-3">Tocá la que querés: la extensión la sube sola a PedidosYa (sin abrir el explorador) y confirma. PedidosYa la revisa y la publica en unos minutos.</p>
+                ${cur}
+                ${opts.length ? `<div class="grid grid-cols-2 sm:grid-cols-3 gap-3">${cards}</div>` : '<div class="text-sm text-gray-600 mb-2">Todavía no hay fotos para elegir. Pedíselas a Claude, o pegá abajo la dirección de una foto.</div>'}
+                <div class="mt-4 flex gap-2 items-center"><input id="peya-photo-url" placeholder="…o pegá la dirección (https://…) de una foto" class="flex-1 border rounded-lg px-3 py-2 text-sm">
+                    <button onclick="peyaUI.choosePhotoUrl('${l.id}')" class="px-3 py-2 rounded-lg bg-gray-700 text-white text-sm">Usar esta</button></div>
+            </div>`;
+            document.body.appendChild(box);
+        }
+        function closePhotoPicker() { const b = document.getElementById('peya-photo-picker'); if (b) b.remove(); }
+        async function requestPhoto(id, url, note) {
+            const l = cfg.listings[id];
+            if (!l || !/^https:\/\//.test(url || '')) { showNotification('Esa dirección no sirve (tiene que empezar con https://)', 'warning'); return; }
+            if (l.missing) { showNotification('Esa publicación ya no está en el portal', 'warning'); return; }
+            if (!extOn()) showNotification('Ojo: la extensión no está conectada. La foto queda en espera hasta que abras la página puente en Chrome.', 'warning', 7000);
+            if (!(await showConfirmModal('¿Subir esta foto a "' + l.name + '" en PedidosYa?' + (note ? '\n\n' + note : '') + (l.photoUrl ? '\n\nReemplaza la foto que tiene ahora.' : '')))) return;
+            l.photoPending = { url, at: Date.now(), by: 'manual' };
+            l.photoError = null;
+            await saveListing(l);
+            addEvent({ type: 'foto', listingId: l.id, name: l.name, category: l.category, by: 'manual', result: 'pendiente', detail: 'Subir foto elegida' });
+            closePhotoPicker();
+            showNotification('📷 Listo: la extensión sube la foto de "' + l.name + '"', 'success', 5000);
+            render();
+        }
+        function choosePhoto(id, i) {
+            const l = cfg.listings[id];
+            const o = l && (l.photoOptions || []).filter(x => x && /^https:\/\//.test(x.url || ''))[i];
+            if (o) return requestPhoto(id, o.url, o.note || '');
+        }
+        function choosePhotoUrl(id) { const v = (document.getElementById('peya-photo-url') || {}).value || ''; return requestPhoto(id, v.trim(), ''); }
+        async function cancelPhoto(id) {
+            const l = cfg.listings[id];
+            if (!l || !l.photoPending) return;
+            l.photoPending = null;
+            await saveListing(l);
+            render();
+        }
+
         // ---- Precios en PedidosYa ----
         async function requestPrice(id, price, by) {
             const l = cfg.listings[id];
@@ -41252,12 +41305,17 @@ RESULTADOS:
                             ? `<div class="w-14 h-14 rounded-lg bg-red-50 border border-red-200 flex flex-col items-center justify-center text-[10px] text-red-600 font-semibold leading-tight text-center shrink-0">📷<br>sin foto</div>`
                             : l.photoUrl ? `<img src="${esc(l.photoUrl)}" alt="" loading="lazy" referrerpolicy="no-referrer" class="w-14 h-14 rounded-lg object-cover shrink-0 bg-gray-100">`
                             : `<div class="w-14 h-14 rounded-lg bg-gray-100 flex items-center justify-center text-gray-400 text-xs shrink-0" title="Tocá 'Traer productos' para leer la foto">?</div>`;
+                        const nOpt = (l.photoOptions || []).length;
                         return `<div class="px-4 py-3 border-t flex items-center gap-3 flex-wrap">
-                            ${photoHtml}
+                            <button onclick="peyaUI.photoPicker('${l.id}')" title="Elegir foto" class="shrink-0 relative">${photoHtml}${nOpt ? `<span class="absolute -top-1 -right-1 bg-orange-500 text-white text-[10px] font-bold rounded-full px-1.5">${nOpt}</span>` : ''}</button>
                             <div class="flex-1 min-w-[220px]">
                                 <div class="font-semibold text-gray-800">${esc(l.name)}${canMake !== null ? ` <span class="ml-1 text-xs font-normal px-2 py-0.5 rounded-full ${canMake > 0 ? 'bg-green-50 text-green-700' : 'bg-red-50 text-red-600'}">se pueden hacer ${fmtQty(canMake)}</span>` : ` <span class="text-gray-400 font-normal">$${formatMoney(l.price || 0)}</span>`}</div>
                                 ${l.description ? `<div class="text-xs text-gray-500">${esc(l.description)}</div>` : ''}
-                                ${l.photo === false ? `<div class="text-xs text-red-600 font-semibold">📷 Sin foto en PedidosYa: el portal no deja cambiarle el precio (y se vende menos). Subile una foto en el portal.</div>` : ''}
+                                ${l.photoPending ? `<div class="text-xs text-blue-700 font-semibold">📷 Subiendo la foto elegida a PedidosYa… <button onclick="peyaUI.cancelPhoto('${l.id}')" class="underline text-gray-500 font-normal">cancelar</button></div>`
+                                    : l.photoError ? `<div class="text-xs text-red-600">⚠️ Foto: ${esc(l.photoError)} <button onclick="peyaUI.photoPicker('${l.id}')" class="underline">elegir otra</button></div>`
+                                    : l.photoSetAt && Date.now() - l.photoSetAt < 3 * 3600000 ? `<div class="text-xs text-green-700">✅ Foto subida · PedidosYa la revisa y la publica en unos minutos</div>`
+                                    : l.photo === false ? `<div class="text-xs text-red-600 font-semibold">📷 Sin foto en PedidosYa: el portal no deja cambiarle el precio (y se vende menos). <button onclick="peyaUI.photoPicker('${l.id}')" class="underline">${nOpt ? 'Elegir foto (' + nOpt + ' opciones)' : 'Poner foto'}</button></div>`
+                                    : nOpt ? `<div class="text-xs"><button onclick="peyaUI.photoPicker('${l.id}')" class="underline text-orange-700">📷 Hay ${nOpt} foto(s) para elegir</button></div>` : ''}
                                 <div class="text-xs mt-1">${recipe || '<span class="text-yellow-700">Sin receta: no se toca hasta que la enlaces</span>'}</div>
                                 ${priceHtml}
                                 ${l.error ? `<div class="text-xs text-red-600 mt-1">⚠️ ${esc(l.error)}</div>` : ''}
@@ -41639,6 +41697,7 @@ RESULTADOS:
             edit: openEditor, closeEditor, saveEditor,
             addManual, submitOrder, voidOrder, orderLine, orderForm: setOrderForm,
             editSet, fillFrom, requestPrice: (id) => requestPrice(id), cancelPrice, updateAllPrices, setPriceSetting,
+            photoPicker, closePhotoPicker, choosePhoto, choosePhotoUrl, cancelPhoto,
             fetchPortal() {
                 if (!extOn()) { showNotification('La extensión no está conectada (abrí la página puente en Chrome con el portal)', 'warning', 7000); return; }
                 // La página puente escucha este pedido y le dice a la extensión que lea el portal

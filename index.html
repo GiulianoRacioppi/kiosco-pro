@@ -40432,6 +40432,81 @@ RESULTADOS:
         function draftPrice(d) { return suggestedPrice({ recipe: [{ productId: d.productId, qty: 1 }] }); }
         function portalCategories() { return Array.from(new Set(Object.values(cfg.listings || {}).filter(l => !l.missing).map(l => l.category))); }
         function draftPhoto(d) { return d.photoRef ? (d._photoThumb || '') : (d.photoUrl || ''); }
+        // ---- Fotos de una carpeta de la compu / del celu (quedan en memoria hasta recargar) ----
+        let folderPhotos = [], localThumbs = {};
+        const normTxt = s => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+            .replace(/(\d+)\s*(grs?|gramos|g|ml|cc|lts?|l|kg|u|un|unid)\b/g, '$1').replace(/[^a-z0-9]+/g, ' ').trim();
+        const STOP = new Set(['de', 'del', 'la', 'el', 'con', 'x', 'y', 'en', 'img', 'image', 'foto', 'photo', 'jpg', 'jpeg', 'png', 'webp', 'copia', 'copy']);
+        const toks = s => normTxt(s).split(' ').filter(t => t && !STOP.has(t));
+        function photoScore(fp, d) {
+            const bc = String(d.barcode || '').replace(/\D/g, '');
+            if (bc.length >= 8 && fp.digits.includes(bc)) return 100;
+            if (!fp.toks.length) return 0;
+            const dt = new Set(toks(d.name + ' ' + (d.invName || '')));
+            const hit = fp.toks.filter(t => dt.has(t)).length;
+            return Math.round(100 * hit / Math.max(fp.toks.length, 2));
+        }
+        function photoTargets() { return Object.values(drafts).filter(d => d.status === 'borrador' || d.status === 'error'); }
+        function bestFor(fp) {
+            let best = null, bs = 0, second = 0;
+            photoTargets().forEach(d => { const s = photoScore(fp, d); if (s > bs) { second = bs; bs = s; best = d; } else if (s > second) second = s; });
+            return bs >= 100 || (bs >= 60 && bs > second) ? best : null;
+        }
+        function loadFolderPhotos(input) {
+            const files = Array.from((input && input.files) || []).filter(f => /^image\//.test(f.type) || /\.(jpe?g|png|webp|gif|bmp|avif)$/i.test(f.name));
+            if (input) input.value = '';
+            if (!files.length) { showNotification('En lo que elegiste no hay fotos (jpg, png, webp)', 'warning'); return; }
+            const seen = new Set(folderPhotos.map(f => f.name + '|' + f.file.size));
+            files.forEach(f => {
+                if (seen.has(f.name + '|' + f.size)) return;
+                const base = f.name.replace(/\.[^.]+$/, '');
+                folderPhotos.push({ i: folderPhotos.length, name: f.name, file: f, url: URL.createObjectURL(f), toks: toks(base), digits: base.replace(/\D+/g, ' '), assign: null });
+            });
+            folderPhotos.forEach(fp => { if (!fp.assign && !fp.used) { const b = bestFor(fp); fp.assign = b ? b.id : null; } });
+            folderReview();
+        }
+        function folderReview() {
+            closePhotoPicker();
+            const targets = photoTargets().sort((a, b) => a.category.localeCompare(b.category) || a.name.localeCompare(b.name));
+            const opts = '<option value="">— no usar —</option>' + targets.map(d => '<option value="' + esc(d.id) + '">' + esc(d.category + ' · ' + d.name) + ((d.photoUrl || d.photoRef) ? '' : '  (sin foto)') + '</option>').join('');
+            const pend = folderPhotos.filter(f => !f.used);
+            const nAs = pend.filter(f => f.assign).length;
+            const box = document.createElement('div');
+            box.id = 'peya-photo-picker';
+            box.className = 'fixed inset-0 z-[9999] bg-black/60 flex items-start justify-center overflow-y-auto p-4';
+            box.onclick = e => { if (e.target === box) closePhotoPicker(); };
+            box.innerHTML = `<div class="bg-gray-50 rounded-2xl w-full max-w-5xl p-5 mt-6">
+                <div class="flex items-center justify-between mb-2"><h3 class="text-lg font-bold">📁 Tus fotos (${pend.length})</h3><button onclick="peyaUI.closePhotoPicker()" class="text-2xl text-gray-500 px-2">×</button></div>
+                <p class="text-xs text-gray-600 mb-3">Reconocí <b>${nAs}</b> por el código de barras o el nombre del archivo. Revisá cada una y cambiá el artículo si no es; las que no reconocí elegilas de la lista. Se recortan a 4:3 con fondo blanco sin cortar el producto.</p>
+                <div class="flex gap-2 mb-3 flex-wrap">
+                    <button id="peya-folder-apply" onclick="peyaUI.folderApply()" class="px-4 py-2 rounded-lg bg-[#fa0050] text-white text-sm font-bold">Usar las ${nAs} asignadas</button>
+                    <label class="px-3 py-2 rounded-lg bg-white border text-sm cursor-pointer">➕ Agregar más fotos<input type="file" accept="image/*" multiple class="hidden" onchange="peyaUI.loadFolderPhotos(this)"></label>
+                </div>
+                ${pend.length ? '<div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">' + pend.map(fp => `<div class="bg-white rounded-xl border-2 ${fp.assign ? 'border-emerald-400' : 'border-gray-200'} overflow-hidden">
+                    <img src="${fp.url}" loading="lazy" class="w-full aspect-[4/3] object-contain bg-white">
+                    <div class="p-2 space-y-1"><div class="text-[11px] text-gray-400 truncate" title="${esc(fp.name)}">${esc(fp.name)}</div>
+                    <select onchange="peyaUI.folderAssign(${fp.i}, this.value)" class="w-full border rounded px-1 py-1 text-xs">${opts.replace('value="' + esc(fp.assign || '') + '"', 'value="' + esc(fp.assign || '') + '" selected')}</select></div></div>`).join('') + '</div>'
+                  : '<p class="text-sm text-gray-600">Ya usaste todas las fotos que cargaste.</p>'}</div>`;
+            document.body.appendChild(box);
+        }
+        function folderAssign(i, id) { const fp = folderPhotos[i]; if (fp) fp.assign = id || null; const n = folderPhotos.filter(f => !f.used && f.assign).length; const b = document.getElementById('peya-folder-apply'); if (b) b.textContent = 'Usar las ' + n + ' asignadas'; }
+        async function folderApply() {
+            const list = folderPhotos.filter(f => !f.used && f.assign && drafts[f.assign]);
+            if (!list.length) { showNotification('No hay fotos asignadas', 'warning'); return; }
+            const ids = list.map(f => f.assign);
+            if (new Set(ids).size !== ids.length) { showNotification('Hay dos fotos asignadas al mismo artículo: dejá una sola', 'warning', 6000); return; }
+            const b = document.getElementById('peya-folder-apply'); let ok = 0;
+            for (const fp of list) {
+                if (b) { b.disabled = true; b.textContent = 'Guardando ' + (ok + 1) + ' de ' + list.length + '…'; }
+                if (await savePhotoFile(fp.assign, fp.file, true, true)) { fp.used = true; localThumbs[fp.assign] = fp.url; ok++; }
+            }
+            showNotification('📷 ' + ok + ' fotos guardadas' + (ok < list.length ? ' (' + (list.length - ok) + ' no se pudieron)' : ''), ok === list.length ? 'success' : 'warning', 6000);
+            closePhotoPicker(); render();
+        }
+        async function draftFolderChoose(id, i) {
+            const fp = folderPhotos[i]; if (!fp) return;
+            if (await savePhotoFile(id, fp.file, true)) { fp.used = true; localThumbs[id] = fp.url; closePhotoPicker(); render(); }
+        }
         function renderPublish() {
             startDraftsListener();
             const all = Object.values(drafts);
@@ -40454,7 +40529,7 @@ RESULTADOS:
                 const editable = d.status === 'borrador' || d.status === 'error';
                 return `<div class="px-4 py-3 border-t flex gap-3 flex-wrap items-start">
                     <button onclick="peyaUI.draftPhotos('${d.id}')" class="shrink-0 relative" title="Elegir foto" ${editable ? '' : 'disabled'}>
-                        ${d.photoRef ? '<div class="w-20 h-16 rounded-lg bg-emerald-50 border border-emerald-300 flex items-center justify-center text-[10px] text-emerald-700 font-bold text-center">📷 Tu foto</div>'
+                        ${d.photoRef ? (localThumbs[d.id] ? `<img src="${localThumbs[d.id]}" class="w-20 h-16 rounded-lg object-contain bg-white border-2 border-emerald-400">` : '<div class="w-20 h-16 rounded-lg bg-emerald-50 border border-emerald-300 flex items-center justify-center text-[10px] text-emerald-700 font-bold text-center">📷 Tu foto</div>')
                           : ph ? `<img src="${esc(ph)}" referrerpolicy="no-referrer" class="w-20 h-16 rounded-lg object-contain bg-white border">`
                           : '<div class="w-20 h-16 rounded-lg bg-red-50 border border-red-200 flex items-center justify-center text-[10px] text-red-600 font-bold">sin foto</div>'}
                         ${nOpt > 1 ? `<span class="absolute -top-1 -right-1 bg-orange-500 text-white text-[10px] font-bold rounded-full px-1.5">${nOpt}</span>` : ''}</button>
@@ -40478,6 +40553,11 @@ RESULTADOS:
                     <p class="text-xs text-gray-500">Para publicar: ${count('borrador')} · en cola: ${count('cola')} · publicados: ${count('publicado')}${count('error') ? ' · con error: ' + count('error') : ''}</p>
                     <p class="text-[11px] text-gray-400">Las fotos de los supermercados son de las marcas o del súper: usarlas es decisión tuya.</p>
                     <div class="flex gap-2 flex-wrap">${cats.map(c => `<button onclick="peyaUI.pubCat('${esc(c)}')" class="px-3 py-1 rounded-full text-xs font-semibold ${c === pubCat ? 'bg-gray-800 text-white' : 'bg-gray-100 text-gray-700'}">${esc(c)} (${all.filter(d => d.category === c && d.status === 'borrador').length})</button>`).join('')}</div>
+                    <div class="flex gap-2 flex-wrap items-center">
+                        <label class="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-sm font-bold cursor-pointer">📁 Cargar carpeta de fotos<input type="file" webkitdirectory directory multiple class="hidden" onchange="peyaUI.loadFolderPhotos(this)"></label>
+                        <label class="px-3 py-1.5 rounded-lg bg-white border text-sm cursor-pointer">🖼️ Elegir fotos sueltas<input type="file" accept="image/*" multiple class="hidden" onchange="peyaUI.loadFolderPhotos(this)"></label>
+                        ${folderPhotos.some(f => !f.used) ? `<button onclick="peyaUI.folderReview()" class="text-sm text-emerald-700 underline">ver las ${folderPhotos.filter(f => !f.used).length} fotos cargadas</button>` : ''}
+                    </div>
                     ${ready.length ? `<button onclick="peyaUI.publishAll()" class="px-3 py-1.5 rounded-lg bg-gray-800 text-white text-sm font-bold">Publicar los ${ready.length} de ${esc(pubCat)} que tienen foto</button>` : ''}
                 </div>
                 ${list.map(card).join('')}
@@ -40494,6 +40574,8 @@ RESULTADOS:
             box.innerHTML = `<div class="bg-gray-50 rounded-2xl w-full max-w-4xl p-5 mt-6">
                 <div class="flex items-center justify-between mb-2"><h3 class="text-lg font-bold">📷 Foto para "${esc(d.name)}"</h3><button onclick="peyaUI.closePhotoPicker()" class="text-2xl text-gray-500 px-2">×</button></div>
                 <p class="text-xs text-gray-500 mb-3">Tocá la que querés usar. Si ninguna es el producto, cerrá y tocá "📷 Sacar foto".</p>
+                ${(() => { const fl = folderPhotos.filter(f => !f.used).map(f => ({ f, s: photoScore(f, d) })).sort((a, b) => b.s - a.s).slice(0, 12);
+                    return fl.length ? '<div class="text-sm font-semibold text-emerald-700 mb-1">De tus fotos</div><div class="grid grid-cols-3 sm:grid-cols-6 gap-2 mb-4">' + fl.map(({ f }) => `<button onclick="peyaUI.draftFolderChoose('${d.id}', ${f.i})" class="bg-white rounded-lg border-2 border-gray-200 hover:border-emerald-500 overflow-hidden" title="${esc(f.name)}"><img src="${f.url}" loading="lazy" class="w-full aspect-[4/3] object-contain bg-white"><div class="text-[10px] text-gray-400 truncate px-1">${esc(f.name)}</div></button>`).join('') + '</div><div class="text-sm font-semibold text-gray-700 mb-1">Del supermercado</div>' : ''; })()}
                 ${opts.length ? '<div class="grid grid-cols-2 sm:grid-cols-3 gap-3">' + opts.map((o, i) => `<button onclick="peyaUI.draftChoose('${d.id}', ${i})" class="text-left bg-white rounded-xl border-2 ${o.url === d.photoUrl && !d.photoRef ? 'border-orange-500' : 'border-gray-200'} hover:border-orange-500 overflow-hidden">
                     <img src="${esc(o.url)}" loading="lazy" referrerpolicy="no-referrer" class="w-full aspect-[4/3] object-contain bg-white">
                     <div class="p-2 text-xs"><div class="font-semibold text-gray-700">${esc(o.note || 'Opción ' + (i + 1))}</div><div class="text-gray-400">${esc(o.credit || '')}</div></div></button>`).join('') + '</div>'
@@ -40518,22 +40600,33 @@ RESULTADOS:
         async function draftOwnPhoto(id, input) {
             const f = input && input.files && input.files[0];
             if (!f) return;
+            if (await savePhotoFile(id, f, false)) { localThumbs[id] = URL.createObjectURL(f); render(); }
+        }
+        // contain = true: entra entera con fondo blanco (fotos de carpeta); false: recorte al centro (cámara)
+        async function savePhotoFile(id, f, contain, quiet) {
             try {
                 const url = URL.createObjectURL(f);
                 const img = await new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = () => rej(new Error('no es una imagen')); im.src = url; });
                 const iw = img.naturalWidth, ih = img.naturalHeight;
-                let sw = iw, sh = Math.round(iw * 3 / 4); if (sh > ih) { sh = ih; sw = Math.round(ih * 4 / 3); }
                 const c = document.createElement('canvas'); c.width = 1200; c.height = 900;
-                const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, 1200, 900); g.drawImage(img, (iw - sw) / 2, (ih - sh) / 2, sw, sh, 0, 0, 1200, 900);
+                const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, 1200, 900);
+                if (contain) {
+                    const k = Math.min(1200 * 0.94 / iw, 900 * 0.94 / ih), w = Math.round(iw * k), h = Math.round(ih * k);
+                    g.imageSmoothingQuality = 'high'; g.drawImage(img, (1200 - w) / 2, (900 - h) / 2, w, h);
+                } else {
+                    let sw = iw, sh = Math.round(iw * 3 / 4); if (sh > ih) { sh = ih; sw = Math.round(ih * 4 / 3); }
+                    g.drawImage(img, (iw - sw) / 2, (ih - sh) / 2, sw, sh, 0, 0, 1200, 900);
+                }
                 let q = 0.85, dataUrl = c.toDataURL('image/jpeg', q);
                 while (dataUrl.length > 700000 && q > 0.4) { q -= 0.1; dataUrl = c.toDataURL('image/jpeg', q); }
                 URL.revokeObjectURL(url);
-                const { doc, setDoc } = await import(FS);
                 const ref = 'peyaPhoto_' + String(id).replace(/[^\w-]/g, '_');
-                await setDoc(doc(window.db, 'kioscos', ref), { dataUrl, at: Date.now() });
+                if (draftUpdateHook) window.__peyaLastPhoto = { id, ref, len: dataUrl.length, w: c.width, h: c.height };
+                else { const { doc, setDoc } = await import(FS); await setDoc(doc(window.db, 'kioscos', ref), { dataUrl, at: Date.now() }); }
                 await draftUpdate({ ['drafts.' + id + '.photoRef']: ref });
-                showNotification('📷 Foto guardada para "' + (drafts[id] ? drafts[id].name : '') + '"', 'success');
-            } catch (e) { showNotification('No se pudo usar esa foto: ' + e.message, 'error'); }
+                if (!quiet) showNotification('📷 Foto guardada para "' + (drafts[id] ? drafts[id].name : '') + '"', 'success');
+                return true;
+            } catch (e) { showNotification('No se pudo usar esa foto (' + (f && f.name || '') + '): ' + e.message, 'error'); return false; }
         }
         async function draftSet(id, key, value) {
             if (!drafts[id]) return;
@@ -42080,7 +42173,7 @@ RESULTADOS:
             addManual, submitOrder, voidOrder, orderLine, orderForm: setOrderForm,
             editSet, fillFrom, requestPrice: (id) => requestPrice(id), cancelPrice, updateAllPrices, setPriceSetting,
             photoPicker, closePhotoPicker, choosePhoto, choosePhotoUrl, cancelPhoto,
-            draftPhotos, draftChoose, draftChooseUrl, draftOwnPhoto, draftSet, publishDraft, publishAll, pubCat(c) { pubCat = c; render(); },
+            draftPhotos, draftChoose, draftChooseUrl, draftOwnPhoto, draftSet, loadFolderPhotos, folderReview, folderAssign, folderApply, draftFolderChoose, publishDraft, publishAll, pubCat(c) { pubCat = c; render(); },
             fetchPortal() {
                 if (!extOn()) { showNotification('La extensión no está conectada (abrí la página puente en Chrome con el portal)', 'warning', 7000); return; }
                 // La página puente escucha este pedido y le dice a la extensión que lea el portal

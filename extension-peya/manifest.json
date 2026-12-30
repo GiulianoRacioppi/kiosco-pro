@@ -1,11 +1,12 @@
 {
   "manifest_version": 3,
   "name": "Kiosco Pro – PedidosYa",
-  "version": "0.13.0",
+  "version": "0.13.1",
   "description": "Pausa, activa, cambia precios y sube fotos de publicaciones del portal de PedidosYa según Kiosco Pro, y lee los pedidos.",
   "permissions": [
     "storage",
-    "scripting"
+    "scripting",
+    "alarms"
   ],
   "host_permissions": [
     "https://giulianoracioppi.github.io/kiosco-pro/*",

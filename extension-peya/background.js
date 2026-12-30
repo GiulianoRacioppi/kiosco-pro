@@ -49,6 +49,32 @@ chrome.runtime.onConnect.addListener(p => {
   p.onDisconnect.addListener(() => { if (puente === p) puente = null; });
 });
 
+// ---- Que arranque siempre solo ----
+// Sin la página puente la extensión no recibe nada. Si no está abierta, la abro yo (fijada, en segundo
+// plano): al abrir Chrome y cada minuto. Si está abierta pero no se conecta hace rato, la recargo.
+const BRIDGE_URL = 'https://giulianoracioppi.github.io/kiosco-pro/peya-puente.html';
+const BRIDGE_MATCH = ['https://giulianoracioppi.github.io/kiosco-pro/peya-puente.html*', 'http://localhost:8765/peya-puente.html*'];
+let noBridgeSince = 0, lastBridgeOpen = 0;
+async function ensureBridge() {
+  if (puente) { noBridgeSince = 0; return; }
+  try {
+    const tabs = await chrome.tabs.query({ url: BRIDGE_MATCH });
+    if (tabs.length) {
+      if (!noBridgeSince) { noBridgeSince = Date.now(); return; }
+      if (Date.now() - noBridgeSince > 2 * 60000) { noBridgeSince = Date.now(); await chrome.tabs.reload(tabs[0].id); }
+      return;
+    }
+    if (Date.now() - lastBridgeOpen < 3 * 60000) return;   // no abrir pestañas en cadena
+    lastBridgeOpen = Date.now();
+    const t = await chrome.tabs.create({ url: BRIDGE_URL, active: false, pinned: true });
+    try { await chrome.tabs.update(t.id, { autoDiscardable: false }); } catch (_) {}
+  } catch (_) {}
+}
+chrome.runtime.onStartup.addListener(() => setTimeout(ensureBridge, 3000));
+chrome.runtime.onInstalled.addListener(() => { setTimeout(ensureBridge, 3000); chrome.alarms.create('vigia', { periodInMinutes: 1 }); });
+chrome.alarms.get('vigia', a => { if (!a) chrome.alarms.create('vigia', { periodInMinutes: 1 }); });
+chrome.alarms.onAlarm.addListener(a => { if (a.name === 'vigia') ensureBridge(); });
+
 function send(msg) { if (puente) { try { puente.postMessage(msg); } catch (_) {} } }
 function status(text) { send({ type: 'status', text }); }
 function alertPuente(text, extra) { send(Object.assign({ type: 'alert', text }, extra || {})); }
@@ -363,10 +389,26 @@ async function ordersTab() {
 // sitio, la abre sola en segundo plano en "Resumen del pedido". Si hay una, la deja como está.
 const ORDERS_HOME = 'https://web-ar.us.restaurant-partners.com/orders';
 let lastOrdersOpen = 0;
+let offOrdersSince = 0;
 async function ensureOrdersTab() {
   try {
     const t = await ordersTab();
-    if (t) { try { await chrome.tabs.update(t.id, { autoDiscardable: false }); } catch (_) {} return t; }
+    if (t) {
+      try { await chrome.tabs.update(t.id, { autoDiscardable: false }); } catch (_) {}
+      // Si quedó en otra página (Pedidos recientes, Ayuda…) y nadie la está mirando, después de 3 min
+      // vuelve a "Resumen del pedido", que es donde aparecen los pedidos nuevos
+      const onOrders = /\/orders(\?|#|\/?$)/.test((t.url || '').replace(/^https:\/\/[^/]+/, ''));
+      let looking = false;
+      if (!onOrders && t.active) { try { looking = (await chrome.windows.get(t.windowId)).focused; } catch (_) {} }
+      if (onOrders || looking) offOrdersSince = 0;
+      else if (!offOrdersSince) offOrdersSince = Date.now();
+      else if (Date.now() - offOrdersSince > 3 * 60000) {
+        offOrdersSince = 0;
+        status('La página de pedidos estaba en otra sección: la llevo a Resumen del pedido.');
+        try { await chrome.tabs.update(t.id, { url: ORDERS_HOME }); } catch (_) {}
+      }
+      return t;
+    }
     if (Date.now() - lastOrdersOpen < 5 * 60000) return null;   // no abrir pestañas en cadena (ej. si pide iniciar sesión)
     lastOrdersOpen = Date.now();
     const nt = await chrome.tabs.create({ url: ORDERS_HOME, active: false });

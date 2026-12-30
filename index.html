@@ -3018,6 +3018,7 @@
                     <div class="bg-gray-50 rounded-xl p-3">
                         <p class="text-xs text-gray-500">Caja + Cuenta hoy</p>
                         <p class="font-bold text-gray-800" id="ats-balance">$0</p>
+                        <p class="text-[10px] text-emerald-700" id="ats-balance-note"></p>
                     </div>
                     <div class="bg-red-50 rounded-xl p-3">
                         <p class="text-xs text-red-600">Gastos fijos próx. 30 días</p>
@@ -3033,6 +3034,7 @@
                         <p class="font-bold text-yellow-800" id="ats-minimum">-$0</p>
                     </div>
                 </div>
+                <div id="ats-ownerloan"></div>
                 <details class="mt-3">
                     <summary class="text-xs text-gray-500 cursor-pointer select-none">Ver pagos que se tuvieron en cuenta y cómo se calcula</summary>
                     <div class="mt-2 text-xs text-gray-600 space-y-2">
@@ -21475,7 +21477,8 @@
         function calculateAvailableToSpend(days = 30) {
             const settings = appState.cashFlowSettings || {};
             const minimum = Math.max(0, parseFloat(settings.lowBalanceThreshold) || 0);
-            const balance = (parseFloat(appState.cash) || 0) + (parseFloat(appState.bank) || 0);
+            const ownerHeld = typeof ownerLoanMoneyHeld === 'function' ? Math.round(ownerLoanMoneyHeld() * 100) / 100 : 0;   // plata tuya de préstamos: no es del negocio
+            const balance = (parseFloat(appState.cash) || 0) + (parseFloat(appState.bank) || 0) - ownerHeld;
 
             // Ganancia diaria estimada
             const today = new Date();
@@ -21737,6 +21740,10 @@
             }
 
             document.getElementById('ats-balance').textContent = '$' + formatMoney(r.balance);
+            const olBox = document.getElementById('ats-ownerloan');
+            if (olBox) olBox.innerHTML = ownerLoanHeldHtml(true);
+            const olNote = document.getElementById('ats-balance-note');
+            if (olNote) olNote.textContent = ownerLoanMoneyHeld() > 0 ? 'sin $' + formatMoney(ownerLoanMoneyHeld()) + ' de tu préstamo' : '';
             document.getElementById('ats-fixed').textContent = '-$' + formatMoney(r.fixedTotal);
             document.getElementById('ats-profit').textContent = '+$' + formatMoney(r.profitTotal);
             document.getElementById('ats-profit-daily').textContent = '$' + formatMoney(r.dailyProfit) + '/día' + (r.profitSource === 'manual' ? ' (ingreso estimado a mano)' : ' (prom. últimos 30 días)');
@@ -23114,6 +23121,7 @@
                         '<div class="bg-green-50 rounded-lg p-2"><p class="text-[11px] text-green-700">Devuelto</p><p class="font-bold text-green-800 text-lg">$' + formatMoney(repaid) + '</p></div></div>' +
                     '<div class="h-3 rounded-full bg-gray-200 overflow-hidden"><div class="h-3 bg-green-500" style="width:' + pct + '%"></div></div>' +
                     '<p class="text-[11px] text-gray-500 mt-0.5">' + pct + '% devuelto</p>' +
+                    (l.origin === 'owner' ? ownerLoanHeldHtml(true, l.id) : '') +
                     (open ? '<p class="text-xs text-gray-700 mt-1">' + loanModeText(l) + (l.deadline ? ' · límite ' + fmtD(l.deadline) : '') + '</p>' +
                         (l.status === 'paused' ? '<p class="text-xs text-yellow-800 mt-1">Pausado: no se descuenta del sueldo hasta reanudarlo.</p>'
                             : (est.endDate ? '<p class="text-xs text-gray-700">Termina de pagar con el pago del <strong>' + fmtD(est.endDate) + '</strong> (' + est.quincenas + ' quincena' + (est.quincenas === 1 ? '' : 's') + ')</p>' : '<p class="text-xs text-orange-700">Con esta forma no devuelve nada por quincena.</p>')) +
@@ -23283,6 +23291,104 @@
             renderAll();
             showNotification('Pago de $' + formatMoney(amount) + ' registrado' + (loan.status === 'paid' ? ': ¡préstamo cancelado!' : ''), 'success');
         }
+
+        // ---- Plata del dueño que devuelve un empleado (préstamo con plata tuya) ----
+        // Lo que devuelve con el sueldo o en pagos extra a Caja/Cuenta queda en el negocio, pero es TUYO.
+        // Acá se ve cuánto se juntó, y "Lo retiré" la saca de Caja/Cuenta sin contarla como gasto ni
+        // bajar la ganancia (es devolución de tu capital: ADJ-MANUAL- negativo, como "Préstamo / Capital").
+        function ownerLoanHeld(l) {
+            const r = { cash: 0, bank: 0, in: 0, out: 0, total: 0 };
+            if (!l || l.origin !== 'owner' || l.status === 'deleted') return r;
+            (l.repayments || []).forEach(x => {
+                const a = parseFloat(x.amount) || 0;
+                let dest = x.dest;
+                if (x.kind === 'payroll') { const pay = (appState.payrollPayments || []).find(pp => pp.id === x.payId); dest = pay && pay.source === 'bank' ? 'bank' : 'cash'; }
+                if (dest === 'cash' || dest === 'bank') { r[dest] += a; r.in += a; }
+            });
+            (l.withdrawals || []).forEach(w => (w.parts || []).forEach(pt => { r[pt.target] -= parseFloat(pt.amount) || 0; r.out += parseFloat(pt.amount) || 0; }));
+            r.cash = Math.max(0, Math.round(r.cash * 100) / 100); r.bank = Math.max(0, Math.round(r.bank * 100) / 100);
+            r.total = Math.round((r.cash + r.bank) * 100) / 100;
+            return r;
+        }
+        function ownerLoansHeldList() {
+            return (appState.employeeLoans || []).filter(l => l && l.origin === 'owner' && l.status !== 'deleted')
+                .map(l => ({ l, h: ownerLoanHeld(l), emp: (appState.employees || []).find(e => e.id === l.employeeId) }))
+                .filter(x => x.h.in > 0);
+        }
+        function ownerLoanMoneyHeld() { return ownerLoansHeldList().reduce((s, x) => s + x.h.total, 0); }
+
+        async function withdrawOwnerLoanMoney(loanId) {
+            const l = (appState.employeeLoans || []).find(x => x.id === loanId);
+            if (!l) return;
+            const emp = (appState.employees || []).find(e => e.id === l.employeeId);
+            const h = ownerLoanHeld(l);
+            if (!(h.total > 0)) { showNotification('No queda plata de este préstamo para retirar', 'info'); return; }
+            const raw = await showPromptModal('¿Cuánto retiraste de lo que devolvió ' + (emp ? emp.name : 'el empleado') + '?\n\nQueda en el negocio: $' + formatMoney(h.total) +
+                (h.bank > 0 ? ' ($' + formatMoney(h.cash) + ' en Caja y $' + formatMoney(h.bank) + ' en Cuenta)' : ' (en Caja)') +
+                '\nEs plata tuya: sale de ' + (h.bank > 0 && h.cash > 0 ? 'Caja (y lo que falte de Cuenta)' : h.bank > 0 ? 'Cuenta' : 'Caja') + ' pero NO cuenta como gasto ni baja la ganancia del negocio.', String(h.total));
+            if (raw === null || raw === undefined) return;
+            const rawS = String(raw).trim();
+            let amount = Math.round((parseFloat(rawS.includes(',') ? rawS.replace(/\./g, '').replace(',', '.') : (/^\d{1,3}(\.\d{3})+$/.test(rawS) ? rawS.replace(/\./g, '') : rawS)) || 0) * 100) / 100;
+            if (!(amount > 0)) { showNotification('Poné el monto', 'error'); return; }
+            if (amount > h.total) amount = h.total;
+            const fromCash = Math.min(amount, h.cash), fromBank = Math.round((amount - fromCash) * 100) / 100;
+            if (fromCash > 0 && !requireCashOpeningFor(() => withdrawOwnerLoanMoney(loanId))) return;
+            if (fromCash > (parseFloat(appState.cash) || 0) + 0.01) { showNotification('En la Caja no hay $' + formatMoney(fromCash), 'error'); return; }
+            if (fromBank > (parseFloat(appState.bank) || 0) + 0.01) { showNotification('En la Cuenta no hay $' + formatMoney(fromBank), 'error'); return; }
+            const loan = (appState.employeeLoans || []).find(x => x.id === loanId);
+            if (!loan) return;
+            const now = Date.now(), today = formatDateISO(appState.activeDate || new Date(now));
+            const user = appState.currentUser ? appState.currentUser.name : null;
+            const concept = 'Retiro de lo que devolvió ' + (emp ? emp.name : '') + ' del préstamo con tu plata' + (loan.note ? ' (' + loan.note + ')' : '');
+            if (!Array.isArray(appState.capitalAdjustments)) appState.capitalAdjustments = [];
+            const parts = [];
+            [['cash', fromCash], ['bank', fromBank]].forEach(([target, a]) => {
+                if (!(a > 0)) return;
+                const adjId = 'ADJ-MANUAL-LOANOUT-' + now + '-' + target;
+                if (target === 'cash') appState.cash -= a; else appState.bank -= a;
+                appState.capitalAdjustments.push({ id: adjId, date: today, amount: -a, target, concept, loanId: loan.id, user, timestamp: now });
+                parts.push({ target, amount: a, adjId });
+            });
+            loan.withdrawals = (loan.withdrawals || []).concat({ id: 'LWD-' + now, date: today, amount, parts, user, timestamp: now });
+            touchEmp(loan);
+            saveToLocalStorage();
+            renderEmployeeLoansModal();
+            renderAll();
+            showNotification('💵 Anotado: retiraste $' + formatMoney(amount) + ' de tu préstamo. No cuenta como gasto del negocio.', 'success');
+        }
+        async function undoOwnerLoanWithdrawal(loanId, wId) {
+            const l = (appState.employeeLoans || []).find(x => x.id === loanId);
+            const w = l && (l.withdrawals || []).find(x => x.id === wId);
+            if (!w) return;
+            if (!(await showConfirmModal('¿Deshacer el retiro de $' + formatMoney(w.amount) + ' del ' + w.date + '? La plata vuelve a figurar en ' + w.parts.map(pt => pt.target === 'bank' ? 'Cuenta' : 'Caja').join(' y ') + '.'))) return;
+            (w.parts || []).forEach(pt => {
+                if (pt.target === 'cash') appState.cash += pt.amount; else appState.bank += pt.amount;
+                appState.capitalAdjustments = (appState.capitalAdjustments || []).filter(a => a.id !== pt.adjId);
+            });
+            l.withdrawals = l.withdrawals.filter(x => x.id !== wId);
+            touchEmp(l);
+            saveToLocalStorage();
+            renderEmployeeLoansModal();
+            renderAll();
+        }
+        window.withdrawOwnerLoanMoney = withdrawOwnerLoanMoney;
+        window.undoOwnerLoanWithdrawal = undoOwnerLoanWithdrawal;
+        function ownerLoanHeldHtml(compact, onlyId) {
+            const list = ownerLoansHeldList().filter(x => !onlyId || x.l.id === onlyId);
+            if (!list.length) return '';
+            const fmtD = (ds) => { const [y, m, d] = String(ds || '').split('-'); return d + '/' + m; };
+            return list.map(({ l, h, emp }) => '<div class="rounded-xl border border-emerald-200 bg-emerald-50 p-3 ' + (compact ? 'mt-3' : '') + '">' +
+                '<div class="flex flex-wrap items-center justify-between gap-2"><p class="text-sm font-bold text-emerald-800">💵 Tu préstamo a ' + escapeHtml(emp ? emp.name : 'empleado') + (l.note ? ' (' + escapeHtml(l.note) + ')' : '') + '</p>' +
+                (h.total > 0 ? '<button onclick="withdrawOwnerLoanMoney(\'' + l.id + '\')" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold">Lo retiré</button>' : '<span class="text-xs font-bold text-emerald-700">✅ Todo retirado</span>') + '</div>' +
+                '<div class="grid grid-cols-3 gap-2 mt-2 text-xs">' +
+                    '<div><p class="text-gray-500">Te devolvió</p><p class="font-bold text-gray-800">$' + formatMoney(h.in) + '</p></div>' +
+                    '<div><p class="text-gray-500">Retiraste</p><p class="font-bold text-gray-800">$' + formatMoney(h.out) + '</p></div>' +
+                    '<div><p class="text-emerald-700">Sin retirar (en ' + (h.bank > 0 && h.cash > 0 ? 'Caja y Cuenta' : h.bank > 0 ? 'Cuenta' : 'Caja') + ')</p><p class="font-bold text-emerald-800 text-base">$' + formatMoney(h.total) + '</p></div></div>' +
+                '<p class="text-[11px] text-gray-500 mt-1">Es plata tuya: no es del negocio, por eso no cuenta en "Podés gastar". Al retirarla no se anota como gasto ni baja la ganancia.</p>' +
+                ((l.withdrawals || []).length ? '<p class="text-[11px] text-gray-600 mt-1">Retiros: ' + l.withdrawals.map(w => fmtD(w.date) + ' $' + formatMoney(w.amount) + ' <button onclick="undoOwnerLoanWithdrawal(\'' + l.id + '\', \'' + w.id + '\')" class="text-gray-400 hover:text-red-600" title="Deshacer">✕</button>').join(' · ') + '</p>' : '') +
+                '</div>').join('');
+        }
+        window.ownerLoanHeldHtml = ownerLoanHeldHtml;
 
         async function removeLoanRepayment(loanId, repId) {
             const l = getEmployeeLoans().find(x => x.id === loanId);

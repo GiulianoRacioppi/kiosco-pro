@@ -949,6 +949,15 @@
                         <button onclick="setWithdrawalType('loan')" id="btn-wtype-loan" class="flex-1 py-2 rounded-lg border-2 border-gray-200 text-gray-600 text-xs">
                             <i class="fas fa-hand-holding-usd"></i> Préstamo / Capital
                         </button>
+                        <button onclick="setWithdrawalType('ownerloan')" id="btn-wtype-ownerloan" class="hidden flex-1 py-2 rounded-lg border-2 border-gray-200 text-gray-600 text-xs">
+                            <i class="fas fa-coins"></i> Lo que me devolvieron
+                        </button>
+                    </div>
+                    <div id="withdrawal-ownerloan-box" class="hidden mt-2 rounded-lg bg-emerald-50 border border-emerald-200 p-2 text-xs text-emerald-800">
+                        <label class="block font-semibold mb-1">¿De qué préstamo?</label>
+                        <select id="wd-ownerloan-select" onchange="refreshOwnerLoanWithdrawOption()" class="w-full border rounded-lg px-2 py-1.5 text-sm bg-white"></select>
+                        <p id="wd-ownerloan-info" class="mt-1"></p>
+                        <p class="text-[11px] text-gray-500 mt-1">Es plata tuya que te devolvió el empleado: sale de la Caja/Cuenta pero no es gasto ni baja la ganancia del negocio. Podés retirar una parte.</p>
                     </div>
                     <p id="withdrawal-loan-hint" class="hidden text-[11px] text-gray-400 mt-1">Para devolver un préstamo o retirar capital que habías puesto vos -- no es un gasto real, así que no resta de tu Ganancia del Negocio.</p>
                 </div>
@@ -23351,27 +23360,50 @@
             if (fromCash > 0 && !requireCashOpeningFor(() => withdrawOwnerLoanMoney(loanId))) return;
             if (fromCash > (parseFloat(appState.cash) || 0) + 0.01) { showNotification('En la Caja no hay $' + formatMoney(fromCash), 'error'); return; }
             if (fromBank > (parseFloat(appState.bank) || 0) + 0.01) { showNotification('En la Cuenta no hay $' + formatMoney(fromBank), 'error'); return; }
+            recordOwnerLoanWithdrawal(loanId, [{ target: 'cash', amount: fromCash }, { target: 'bank', amount: fromBank }]);
+        }
+        function recordOwnerLoanWithdrawal(loanId, partsIn, conceptIn) {
             const loan = (appState.employeeLoans || []).find(x => x.id === loanId);
-            if (!loan) return;
+            if (!loan) return false;
+            const emp = (appState.employees || []).find(e => e.id === loan.employeeId);
             const now = Date.now(), today = formatDateISO(appState.activeDate || new Date(now));
             const user = appState.currentUser ? appState.currentUser.name : null;
-            const concept = 'Retiro de lo que devolvió ' + (emp ? emp.name : '') + ' del préstamo con tu plata' + (loan.note ? ' (' + loan.note + ')' : '');
+            const concept = conceptIn || ('Retiro de lo que devolvió ' + (emp ? emp.name : '') + ' del préstamo con tu plata' + (loan.note ? ' (' + loan.note + ')' : ''));
             if (!Array.isArray(appState.capitalAdjustments)) appState.capitalAdjustments = [];
             const parts = [];
-            [['cash', fromCash], ['bank', fromBank]].forEach(([target, a]) => {
+            partsIn.forEach(({ target, amount: a }) => {
                 if (!(a > 0)) return;
                 const adjId = 'ADJ-MANUAL-LOANOUT-' + now + '-' + target;
                 if (target === 'cash') appState.cash -= a; else appState.bank -= a;
                 appState.capitalAdjustments.push({ id: adjId, date: today, amount: -a, target, concept, loanId: loan.id, user, timestamp: now });
                 parts.push({ target, amount: a, adjId });
             });
+            const amount = Math.round(parts.reduce((s, x) => s + x.amount, 0) * 100) / 100;
             loan.withdrawals = (loan.withdrawals || []).concat({ id: 'LWD-' + now, date: today, amount, parts, user, timestamp: now });
             touchEmp(loan);
             saveToLocalStorage();
-            renderEmployeeLoansModal();
+            try { renderEmployeeLoansModal(); } catch (_) {}
             renderAll();
-            showNotification('💵 Anotado: retiraste $' + formatMoney(amount) + ' de tu préstamo. No cuenta como gasto del negocio.', 'success');
+            const left = ownerLoanHeld(loan).total;
+            showNotification('💵 Anotado: retiraste $' + formatMoney(amount) + ' de lo que devolvió ' + (emp ? emp.name : 'el empleado') + '. No cuenta como gasto. Quedan $' + formatMoney(left) + ' sin retirar.', 'success', 6000);
+            return true;
         }
+        function refreshOwnerLoanWithdrawOption() {
+            const btn = document.getElementById('btn-wtype-ownerloan');
+            const sel = document.getElementById('wd-ownerloan-select');
+            if (!btn || !sel) return;
+            const list = typeof ownerLoansHeldList === 'function' ? ownerLoansHeldList().filter(x => x.h.total > 0) : [];
+            btn.classList.toggle('hidden', !list.length);
+            if (!list.length && withdrawalType === 'ownerloan') setWithdrawalType('owner');
+            const cur = sel.value;
+            sel.innerHTML = list.map(({ l, h, emp }) => '<option value="' + l.id + '">' + escapeHtml((emp ? emp.name : 'Empleado') + (l.note ? ' · ' + l.note : '')) + ' — sin retirar $' + formatMoney(h.total) + '</option>').join('');
+            if (cur && list.some(x => x.l.id === cur)) sel.value = cur;
+            const x = list.find(y => y.l.id === sel.value);
+            const info = document.getElementById('wd-ownerloan-info');
+            if (info) info.innerHTML = x ? 'Te devolvió <b>$' + formatMoney(x.h.in) + '</b> · ya retiraste $' + formatMoney(x.h.out) + ' · quedan <b>$' + formatMoney(x.h.total) + '</b>' + (x.h.bank > 0 ? ' ($' + formatMoney(x.h.cash) + ' en Caja, $' + formatMoney(x.h.bank) + ' en Cuenta)' : ' en Caja') : '';
+        }
+        window.refreshOwnerLoanWithdrawOption = refreshOwnerLoanWithdrawOption;
+
         async function undoOwnerLoanWithdrawal(loanId, wId) {
             const l = (appState.employeeLoans || []).find(x => x.id === loanId);
             const w = l && (l.withdrawals || []).find(x => x.id === wId);
@@ -25381,6 +25413,7 @@
             
             setAdjustTarget(target);
             if (type) setAdjustType(type);
+            refreshOwnerLoanWithdrawOption();
             
             document.getElementById('adjust-money-modal').classList.add('active');
         }
@@ -25396,8 +25429,9 @@
 
         function setWithdrawalType(type) {
             withdrawalType = type;
-            const types = ['owner', 'salary', 'other', 'loan'];
+            const types = ['owner', 'salary', 'other', 'loan', 'ownerloan'];
             const colors = {
+                ownerloan: 'border-emerald-500 bg-emerald-50 text-emerald-700',
                 owner: 'border-purple-500 bg-purple-50 text-purple-700',
                 salary: 'border-blue-500 bg-blue-50 text-blue-700',
                 other: 'border-gray-500 bg-gray-50 text-gray-700',
@@ -25406,13 +25440,17 @@
             types.forEach(t => {
                 const btn = document.getElementById('btn-wtype-' + t);
                 if (btn) {
-                    btn.className = t === type
+                    const hid = btn.classList.contains('hidden') ? 'hidden ' : '';
+                    btn.className = hid + (t === type
                         ? 'flex-1 py-2 rounded-lg border-2 ' + colors[t] + ' font-bold text-xs'
-                        : 'flex-1 py-2 rounded-lg border-2 border-gray-200 text-gray-600 text-xs';
+                        : 'flex-1 py-2 rounded-lg border-2 border-gray-200 text-gray-600 text-xs');
                 }
             });
             const hint = document.getElementById('withdrawal-loan-hint');
             if (hint) hint.classList.toggle('hidden', type !== 'loan');
+            const olb = document.getElementById('withdrawal-ownerloan-box');
+            if (olb) olb.classList.toggle('hidden', type !== 'ownerloan');
+            if (type === 'ownerloan') refreshOwnerLoanWithdrawOption();
         }
 
         function setAdjustTarget(target) {
@@ -25456,6 +25494,19 @@
             
             if (!amount || amount <= 0) {
                 showNotification('Ingrese un monto válido', 'error');
+                return;
+            }
+            if (adjustType !== 'add' && withdrawalType === 'ownerloan') {
+                const loanId = (document.getElementById('wd-ownerloan-select') || {}).value;
+                const l = (appState.employeeLoans || []).find(x => x.id === loanId);
+                if (!l) { showNotification('Elegí el préstamo', 'error'); return; }
+                if (adjustTarget !== 'cash' && adjustTarget !== 'bank') { showNotification('Elegí Caja o Cuenta', 'error'); return; }
+                const h = ownerLoanHeld(l), avail = h[adjustTarget];
+                const where = adjustTarget === 'cash' ? 'Caja' : 'Cuenta';
+                if (amount > avail + 0.01) { showNotification('De ese préstamo quedan $' + formatMoney(avail) + ' sin retirar en ' + where, 'error'); return; }
+                if (amount > (adjustTarget === 'cash' ? appState.cash : appState.bank) + 0.01) { showNotification('Fondos insuficientes en ' + where, 'error'); return; }
+                recordOwnerLoanWithdrawal(l.id, [{ target: adjustTarget, amount: Math.round(amount * 100) / 100 }], concept);
+                closeAdjustModal();
                 return;
             }
 

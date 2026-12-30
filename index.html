@@ -5288,16 +5288,32 @@
                 console.error('Inventory form NOT FOUND!');
             }
             
-            // Confirmar al salir con carrito activo
+            // Al salir con carrito activo: se guarda el carrito y se recupera al volver a abrir.
+            // En la app de escritorio (Electron) no se frena el cierre: ahí no aparece el cartel de
+            // "¿Seguro que querés salir?" y la ventana simplemente no se cerraba.
+            const CART_SAVED_KEY = 'kioscopro-cart-saved';
             window.addEventListener('beforeunload', (e) => {
                 // Asegura que un guardado agrupado (ver saveToLocalStorage) no se
                 // pierda si la pestaña se cierra justo dentro de esa ventana de ~200ms.
-                flushSaveToLocalStorageNow();
-                if (appState.cart.length > 0) {
+                try { flushSaveToLocalStorageNow(); } catch (_) {}
+                try {
+                    if (appState.cart.length > 0) localStorage.setItem(CART_SAVED_KEY, JSON.stringify({ at: Date.now(), cart: appState.cart }));
+                    else localStorage.removeItem(CART_SAVED_KEY);
+                } catch (_) {}
+                if (appState.cart.length > 0 && !/Electron/i.test(navigator.userAgent)) {
                     e.preventDefault();
                     e.returnValue = 'Tienes productos en el carrito. ¿Seguro que quieres salir?';
                 }
             });
+            // Recuperar el carrito que quedó abierto al cerrar (hasta 12 horas)
+            try {
+                const sv = JSON.parse(localStorage.getItem(CART_SAVED_KEY) || 'null');
+                localStorage.removeItem(CART_SAVED_KEY);
+                if (sv && Array.isArray(sv.cart) && sv.cart.length && Date.now() - sv.at < 12 * 3600000 && !appState.cart.length) {
+                    appState.cart = sv.cart;
+                    setTimeout(() => { try { renderCart(); showNotification('🛒 Recuperé el carrito que quedó abierto (' + sv.cart.length + ' producto' + (sv.cart.length === 1 ? '' : 's') + ')', 'info', 6000); } catch (_) {} }, 1500);
+                }
+            } catch (_) {}
             
             // Tecla ENTER para completar venta (solo en sección vender)
             document.addEventListener('keydown', (e) => {

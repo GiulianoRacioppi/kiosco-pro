@@ -147,7 +147,7 @@ async function portalTab() {
   if (!tab && openedTabId !== null) {
     // La que abrí antes sigue abierta pero fuera del portal (ej. pantalla de inicio de sesión): no abro otra
     const prev = await chrome.tabs.get(openedTabId).catch(() => null);
-    if (prev) { status('✖ La pestaña de PedidosYa pide iniciar sesión: entrá con tu usuario en esa pestaña.'); return null; }
+    if (prev) { await showTab(prev); status('✖ La pestaña de PedidosYa pide iniciar sesión: te la puse adelante, entrá con tu usuario.'); return null; }
     openedTabId = null;
   }
   if (!tab) {
@@ -163,6 +163,15 @@ async function portalTab() {
 
 // Si la pestaña del portal se abrió antes de instalar o recargar la extensión, no tiene
 // el lector cargado: se le carga (es el mismo portal.js de siempre) y se reintenta una vez.
+// Pone adelante una pestaña (para que veas el portal cuando pide iniciar sesión)
+async function showTab(tab) {
+  try {
+    if (typeof tab === 'number') tab = await chrome.tabs.get(tab);
+    await chrome.tabs.update(tab.id, { active: true });
+    await chrome.windows.update(tab.windowId, { focused: true });
+  } catch (_) {}
+}
+
 async function ask(tabId, msg, timeoutMs = 90000, file = 'portal.js') {
   let r = await askOnce(tabId, msg, timeoutMs);
   if (!r.ok && r.noReceiver) {
@@ -171,6 +180,8 @@ async function ask(tabId, msg, timeoutMs = 90000, file = 'portal.js') {
       r = await askOnce(tabId, msg, timeoutMs);
     } catch (e) { r = { ok: false, error: 'No pude engancharme al portal: recargá la pestaña del portal (F5). ' + (e && e.message || '') }; }
   }
+  // Si el portal pide iniciar sesión, se pone adelante esa pestaña para que entres
+  if (r && !r.ok && /sesi[oó]n/i.test(r.error || '')) await showTab(tabId);
   return r;
 }
 
@@ -210,8 +221,8 @@ async function process() {
         const r = await exclusive(() => applyOne(item), (item.action === 'price' ? 'precio de ' : item.action === 'photo' ? 'foto de ' : item.action === 'pause' ? 'pausar ' : 'activar ') + '"' + item.name + '"');
         if (r.retryLater) { status(r.detail + ' · queda pendiente'); break; }
         done.add(doneKey); // no se reintenta: si falló, queda en Error
-        send({ type: 'result', action: item.action, listingId: item.listingId, pendingAt: item.pendingAt, simulated: false, ok: r.ok, state: r.state || null, price: r.price || null, photo: r.photo, photoUrl: r.photoUrl || null, exists: !!r.exists, created: !!r.created, detail: r.detail });
-        if (!r.ok) alertPuente('"' + item.category + ' › ' + item.name + '": ' + r.detail, { name: item.name, category: item.category });
+        send({ type: 'result', action: item.action, listingId: item.listingId, pendingAt: item.pendingAt, simulated: false, ok: r.ok, state: r.state || null, price: r.price || null, photo: r.photo, photoUrl: r.photoUrl || null, exists: !!r.exists, created: !!r.created, detail: r.detail, review: !!r.review });
+        if (!r.ok && !r.review) alertPuente('"' + item.category + ' › ' + item.name + '": ' + r.detail, { name: item.name, category: item.category });
         continue;
       }
       const wait = lastAction + GAP_MS - Date.now();
@@ -281,18 +292,25 @@ async function applyPrice(tab, m) {
   if (from > 0 && (want > from * 2 || want < from / 2)) return { ok: false, detail: 'El precio nuevo ($' + want + ') es más del doble o menos de la mitad del actual ($' + from + '): no lo cambio solo. Cambialo a mano o probalo desde la página puente.' };
   status('Cambiando el precio de "' + m.name + '" a $' + want + '…');
   const r = await ask(tab.id, { type: 'setPrice', category: m.category, name: m.name, price: want }, 90000);
-  if (!r.ok) return { ok: false, detail: r.error || 'falló' };
+  // Si el portal tardó en contestar, puede que igual haya guardado (pasó con '1/2 docena de medialunas'): se va a mirar
+  const timedOut = !r.ok && /no respondió a tiempo/i.test(r.error || '');
+  if (!r.ok && r.inReview) return { ok: false, review: true, detail: r.error };
+  if (!r.ok && !timedOut) return { ok: false, detail: r.error || 'falló' };
   if (r.already) return { ok: true, detail: 'Ya estaba a $' + want + ' en el portal: no toqué nada', price: want };
-  await chrome.storage.local.set({ changes: (await changeLog()).concat(Date.now()) });
+  if (!timedOut) await chrome.storage.local.set({ changes: (await changeLog()).concat(Date.now()) });
   status('Hecho. Volviendo a Menú para verificar el precio…');
   try { await chrome.tabs.update(tab.id, { url: MENU_URL }); } catch (_) { await chrome.tabs.reload(tab.id); }
   await waitTabComplete(tab.id, 30000);
   await new Promise(r2 => setTimeout(r2, 4000));
   let v = await ask(tab.id, { type: 'locate', category: m.category, name: m.name }, 60000);
   if (!v.ok) { await new Promise(r2 => setTimeout(r2, 4000)); v = await ask(tab.id, { type: 'locate', category: m.category, name: m.name }, 60000); }
-  if (!v.ok) return { ok: false, detail: 'Escribí el precio pero no pude verificarlo: ' + v.error };
+  if (!v.ok) return { ok: false, detail: (timedOut ? 'El portal tardó en contestar y no pude ver si guardó: ' : 'Escribí el precio pero no pude verificarlo: ') + v.error };
+  if (v.price != null && Math.abs(v.price - want) < 0.5) return { ok: true, detail: 'Precio cambiado a $' + want + ' y verificado en el portal' + (v.inReview ? ' (PedidosYa lo está revisando: lo publica en unos minutos)' : ''), price: want, review: !!v.inReview };
+  // Guardado pero 'Cambios en revisión': la lista sigue mostrando el precio viejo hasta que PedidosYa lo publique
+  if (v.inReview && !timedOut) return { ok: true, review: true, detail: 'Guardado a $' + want + ': PedidosYa lo está revisando (Cambios en revisión) y lo publica en unos minutos', price: want };
+  if (v.inReview) return { ok: false, review: true, detail: 'El portal tardó en contestar y "' + m.name + '" quedó en revisión: cuando PedidosYa lo publique se vuelve a mirar el precio.' };
+  if (timedOut) return { ok: false, detail: 'El portal no respondió a tiempo y sigue mostrando $' + v.price + ' para "' + m.name + '".' };
   if (v.price == null || Math.abs(v.price - want) >= 0.5) return { ok: false, detail: 'Después de guardar, el portal muestra $' + v.price + ' para "' + m.name + '" (esperaba $' + want + '). No reintento. Si la publicación no tiene foto, PedidosYa no guarda el precio hasta que le pongas una.', price: v.price };
-  return { ok: true, detail: 'Precio cambiado a $' + want + ' y verificado en el portal', price: want };
 }
 
 // Sube la foto elegida en Kiosco Pro a UN producto y lo verifica volviendo a Menú.

@@ -40758,7 +40758,14 @@ RESULTADOS:
             const t = targetPrice(l);
             return !!(l.linked && !l.missing && t > 0 && Math.abs(t - (parseFloat(l.price) || 0)) >= 1);
         }
-        function activePromo(l) { return peyaPromoActive(l.promo, todayISO()) ? l.promo : null; }
+        // Promo cargada en el enlace; si no hay, la del portal ('8% OFF' leído por la extensión), que se toma a tu cargo
+        function activePromo(l) {
+            if (peyaPromoActive(l.promo, todayISO())) return l.promo;
+            const pp = parseFloat(l.portalPromoPct);
+            return pp > 0 ? { type: 'pct', value: pp, share: 100, fromPortal: true } : null;
+        }
+        // Con promoción vigente en el portal, PedidosYa no deja cambiar el precio
+        function portalPromoLocked(l) { return !!l.portalPromoPct; }
 
         // Se llama en cada guardado de Kiosco Pro (venta, compra, ajuste, merma, sync...)
         let evalTimer = null;
@@ -40777,7 +40784,7 @@ RESULTADOS:
             // (no se reintenta un precio que ya dio error).
             if (cfg.settings.autoPrice) {
                 Object.values(cfg.listings).forEach(l => {
-                    if (l.pricePending || l.priceFollow === false || !priceOutdated(l)) return;
+                    if (l.pricePending || l.priceReview || l.priceFollow === false || !priceOutdated(l) || portalPromoLocked(l)) return;
                     const t = targetPrice(l);
                     if (l.priceErrorFor === t) return;
                     l.pricePending = { price: t, by: 'auto', at: Date.now(), from: parseFloat(l.price) || 0 };
@@ -40938,6 +40945,8 @@ RESULTADOS:
             if (!l || l.missing) return;
             const t = Math.round((parseFloat(price) || targetPrice(l)) * 100) / 100;
             if (!(t > 0)) { showNotification('No hay un precio para mandar', 'warning'); return; }
+            if (portalPromoLocked(l) && !(await showConfirmModal('"' + l.name + '" tiene una promoción vigente en PedidosYa' + (l.portalPromoPct > 0 ? ' (' + l.portalPromoPct + '% OFF)' : '') + ' y PedidosYa no deja cambiar el precio mientras dure.\n\n¿Ya la sacaste? Si la sacaste, se manda el precio igual.'))) return;
+            if (portalPromoLocked(l)) { l.portalPromoPct = null; }
             l.pricePending = { price: t, by: by || 'manual', at: Date.now(), from: parseFloat(l.price) || 0 };
             l.priceError = null; l.priceErrorFor = null;
             await saveListing(l);
@@ -41573,6 +41582,27 @@ RESULTADOS:
             }
             if (currentSection === 'peya') render();
         }
+        // Abre el portal de PedidosYa en Chrome (donde está la extensión) para iniciar sesión.
+        // En la app de escritorio lo abre main.js con Chrome; en el navegador, una pestaña nueva.
+        const PEYA_LOGIN_URLS = { menu: 'https://portal-app.pedidosya.com/menu-management-v2', pedidos: 'https://web-ar.us.restaurant-partners.com/orders' };
+        async function openPeyaLogin(which) {
+            const url = PEYA_LOGIN_URLS[which] || PEYA_LOGIN_URLS.menu;
+            const d = window.kioscoDesktop;
+            if (d && d.openInChrome) {
+                try {
+                    const r = await d.openInChrome(url);
+                    if (r && r.ok) { showNotification(r.chrome ? 'Abrí PedidosYa en Chrome: poné tu contraseña ahí.' : 'Abrí PedidosYa en el navegador: poné tu contraseña ahí.'); return; }
+                    showNotification('No pude abrir Chrome: ' + ((r && r.error) || 'error'), 'error');
+                    return;
+                } catch (e) {
+                    if (/No handler/i.test(String(e && e.message))) { showNotification('Cerrá y abrí la app de escritorio para usar este botón.', 'error'); return; }
+                    showNotification('No pude abrir Chrome: ' + (e && e.message || e), 'error');
+                    return;
+                }
+            }
+            if (d && d.isElectron) { showNotification('Cerrá y abrí la app de escritorio para usar este botón.', 'error'); return; }
+            window.open(url, '_blank');
+        }
         function dismissUiAlert() {
             try { localStorage.setItem(UI_SEEN, String((cfg.uiAlert && cfg.uiAlert.at) || Date.now())); } catch (_) {}
             render();
@@ -41720,11 +41750,14 @@ RESULTADOS:
                         ${s.mode === 'real' ? 'MODO REAL' : 'Modo simulación'}</button>
                     ${isMasterDevice() ? '' : '<span class="text-xs text-orange-600">Este dispositivo no es el principal: puede mirar y pausar a mano, pero los pedidos y las pausas automáticas los maneja la principal.</span>'}
                     <span class="ml-auto text-xs text-gray-400">${peyaQueue().length} cambio(s) en cola</span>
+                    <button onclick="peyaUI.openPeyaLogin('menu')" class="px-3 py-1 rounded-full text-sm font-semibold bg-white border border-[#fa0050] text-[#fa0050]" title="Abre el portal de Menú en Chrome para iniciar sesión">🔑 Entrar a PedidosYa (Menú)</button>
+                    <button onclick="peyaUI.openPeyaLogin('pedidos')" class="px-3 py-1 rounded-full text-sm font-semibold bg-white border border-[#fa0050] text-[#fa0050]" title="Abre la página de pedidos en Chrome para iniciar sesión">🔑 Entrar a Pedidos</button>
                 </div>
                 ${uiAlertOpen() ? `<div class="bg-red-50 border-2 border-red-400 rounded-2xl p-3 flex flex-wrap items-center gap-3">
                     <span class="font-bold text-red-700">🚨 Aviso de la extensión (${new Date(cfg.uiAlert.at).toLocaleString('es-AR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}):</span>
                     <span class="text-sm text-red-800">${esc(cfg.uiAlert.what)}</span>
-                    <button onclick="peyaUI.dismissUiAlert()" class="ml-auto text-xs bg-white border px-2 py-1 rounded-lg font-bold">Ya lo vi</button></div>` : ''}
+                    ${/sesi[oó]n/i.test(cfg.uiAlert.what || '') ? `<button onclick="peyaUI.openPeyaLogin('${/pedidos|restaurant/i.test(cfg.uiAlert.what) && !/men[uú]/i.test(cfg.uiAlert.what) ? 'pedidos' : 'menu'}')" class="ml-auto text-xs bg-[#fa0050] text-white px-2 py-1 rounded-lg font-bold">🔑 Abrir PedidosYa para poner la contraseña</button>` : ''}
+                    <button onclick="peyaUI.dismissUiAlert()" class="${/sesi[oó]n/i.test(cfg.uiAlert.what || '') ? '' : 'ml-auto '}text-xs bg-white border px-2 py-1 rounded-lg font-bold">Ya lo vi</button></div>` : ''}
                 <div class="flex gap-2 flex-wrap">
                     ${tabs.map(([k, t]) => `<button onclick="peyaUI.tab('${k}')" class="px-4 py-2 rounded-full text-sm font-semibold ${tab === k ? 'bg-[#fa0050] text-white' : 'bg-white text-gray-700 shadow-sm'}">${t}</button>`).join('')}
                 </div>
@@ -41776,6 +41809,11 @@ RESULTADOS:
                             if (l.pricePending) {
                                 const sim = l.priceSimulated && l.priceSimulated.at === l.pricePending.at;
                                 priceHtml += `<div class="text-xs mt-1 text-blue-700">💲 ${sim ? 'Simulado: ' + esc(l.priceSimulated.detail || '') : 'Cambiando precio a $' + formatMoney(l.pricePending.price) + '…'} <button onclick="peyaUI.cancelPrice('${l.id}')" class="underline text-gray-500">cancelar</button></div>`;
+                            } else if (l.priceReview) {
+                                priceHtml += `<div class="text-xs mt-1 text-blue-700 font-semibold">⏳ PedidosYa está revisando el precio $${formatMoney(l.priceReview.price)} ("Cambios en revisión"): lo publica en unos minutos. La página puente se fija sola cada 3 minutos.</div>`;
+                            } else if (priceOutdated(l) && portalPromoLocked(l)) {
+                                priceHtml += `<div class="text-xs mt-1 text-orange-700 font-semibold">🏷️ Promo vigente en PedidosYa${l.portalPromoPct > 0 ? ' (' + l.portalPromoPct + '% OFF)' : ''}: no deja cambiar el precio (debería estar a $${formatMoney(t)}). Cuando la saques:
+                                    <button onclick="peyaUI.requestPrice('${l.id}')" class="ml-1 px-2 py-0.5 rounded bg-white border border-orange-600 text-orange-700">Ya la saqué: actualizar</button></div>`;
                             } else if (priceOutdated(l)) {
                                 priceHtml += `<div class="text-xs mt-1 text-orange-700 font-semibold">⚠️ Debería estar a $${formatMoney(t)}${l.priceFollow === false ? ' (precio fijo)' : ' (con la comisión del ' + comm + '%)'}
                                     <button onclick="peyaUI.requestPrice('${l.id}')" class="ml-1 px-2 py-0.5 rounded bg-orange-600 text-white">Actualizar en PedidosYa</button></div>`;
@@ -41885,6 +41923,81 @@ RESULTADOS:
             </div>`;
         }
 
+        // ---- Buscador de artículos / preparaciones / combos del editor de enlace ----
+        // (reemplaza a los desplegables largos con "Elegí...": se escribe y muestra lo que coincide,
+        // y sin escribir nada sugiere lo que más se parece al nombre de la publicación)
+        const pickNorm = t => String(t || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+        const PICK_STOP = new Set(['de', 'del', 'la', 'el', 'los', 'las', 'con', 'sin', 'y', 'x', 'un', 'una', 'al', 'en', 'para', 'por', 'gr', 'g', 'kg', 'ml', 'lt', 'cc']);
+        const pickStem = w => w.length > 4 && /es$/.test(w) ? w.slice(0, -2) : w.length > 3 && /s$/.test(w) ? w.slice(0, -1) : w;
+        function pickItems(withPromos) {
+            const prods = activeProducts().slice().sort((a, b) => String(a.name).localeCompare(String(b.name), 'es'));
+            const out = prods.map(p => {
+                const w = isWeightProd(p);
+                const st = getProductStock(p);
+                return { key: 'product:' + p.id, name: p.name, kind: p.isComposite ? 'Preparación' : 'Artículo',
+                    info: p.isComposite ? 'se pueden hacer ' + fmtQty(st) : 'stock ' + (w ? fmtQty(Math.round(st * p.weightPerUnit)) + ' g' : fmtQty(st)),
+                    low: !(st > 0), price: parseFloat(p.salePrice) || 0, norm: pickNorm(p.name) };
+            });
+            if (withPromos) (appState.promotions || []).filter(p => p && p.name && promoRecipe(p).length).forEach(p => {
+                out.push({ key: 'promo:' + p.id, name: p.name, kind: 'Combo', info: promoRecipe(p).length + ' artículo(s)', low: false, price: promoPrice(p) || 0, norm: pickNorm(p.name) });
+            });
+            return out;
+        }
+        function pickScore(it, words, all) {
+            const iw = it.norm.split(' ').map(pickStem);
+            let score = 0, hit = 0;
+            for (const w of words) {
+                const ws = pickStem(w);
+                if (iw.includes(ws)) { score += 3; hit++; }
+                else if (iw.some(x => x.startsWith(ws))) { score += 2; hit++; }
+                else if (it.norm.includes(ws)) { score += 1; hit++; }
+            }
+            if (all && hit < words.length) return 0;
+            return score ? score + (it.low ? 0 : 0.5) + (it.kind === 'Combo' ? 0.2 : it.kind === 'Preparación' ? 0.1 : 0) : 0;
+        }
+        function pickResultsHtml(kind, i, j, q, hint) {
+            const typed = pickNorm(q);
+            const words = (typed || pickNorm(hint)).split(' ').filter(w => w && (typed || (!PICK_STOP.has(w) && !/^\d+$/.test(w) && w.length > 2)));
+            const items = pickItems(kind === 'recipe');
+            let found;
+            if (typed) {
+                // Mismo buscador que Vender (fuzzySearchProducts: sin tildes, palabras en cualquier orden,
+                // errores de tipeo y código de barras), y los combos que contienen lo escrito
+                const byKey = new Map(items.map(it => [it.key, it]));
+                const prods = fuzzySearchProducts(q, activeProducts(), 10, { sortBySales: true }).map(p => byKey.get('product:' + p.id)).filter(Boolean);
+                const combos = items.filter(it => it.kind === 'Combo' && pickScore(it, words, true) > 0).slice(0, 3);
+                // Si se escribe 'combo', primero los combos; si no, primero los artículos y preparaciones
+                found = (/^combo/.test(typed) ? combos.concat(prods) : prods.slice(0, 12 - combos.length).concat(combos)).slice(0, 12);
+            } else {
+                found = words.length ? items.map(it => ({ it, sc: pickScore(it, words, false) })).filter(x => x.sc > 0).sort((a, b) => b.sc - a.sc).slice(0, 8).map(x => x.it) : [];
+            }
+            const head = typed ? '' : (found.length ? '<div class="text-xs text-gray-500 px-1">Parecidos a "' + esc(hint || '') + '":</div>' : '<div class="text-xs text-gray-400 px-1">Escribí para buscar.</div>');
+            if (typed && !found.length) return '<div class="text-xs text-gray-400 px-1 py-1">No hay nada que se llame así en el inventario.</div>';
+            const badge = k => k === 'Combo' ? 'bg-pink-100 text-pink-700' : k === 'Preparación' ? 'bg-amber-100 text-amber-800' : 'bg-gray-100 text-gray-600';
+            return head + found.map(it => `<button type="button" onclick="peyaUI.pickChoose('${kind}',${i},${j},'${esc(it.key)}')" class="w-full text-left flex items-center gap-2 px-2 py-1.5 rounded-lg hover:bg-purple-50 border border-transparent hover:border-purple-200">
+                    <span class="text-[10px] px-1.5 py-0.5 rounded ${badge(it.kind)} shrink-0">${it.kind}</span>
+                    <span class="flex-1 text-sm">${esc(it.name)}</span>
+                    <span class="text-xs ${it.low ? 'text-red-600' : 'text-gray-500'} shrink-0">${esc(it.info)}${it.price ? ' · $' + formatMoney(it.price) : ''}</span></button>`).join('');
+        }
+        function pickSearch(kind, i, j, q) {
+            const box = document.getElementById('peya-pick-' + kind + '-' + i + '-' + j);
+            if (box) box.innerHTML = pickResultsHtml(kind, i, j, q, box.dataset.hint || '');
+        }
+        function pickEnter(ev, kind, i, j) {
+            if (ev.key !== 'Enter') return;
+            ev.preventDefault();
+            const b = document.querySelector('#peya-pick-' + kind + '-' + i + '-' + j + ' button');
+            if (b) b.click();
+        }
+        function pickChoose(kind, i, j, key) {
+            const e = editing;
+            if (!e) return;
+            const [type, id] = String(key).split(':');
+            // Un combo (o el primer artículo de una receta vacía) llena la receta entera, como "Cargar desde..."
+            if (kind === 'recipe' && (type === 'promo' || cleanRecipe(e.recipe).length === 0)) { fillFrom(key); return; }
+            editSet(kind, i, j, 'productId', id);
+        }
+
         function renderEditor() {
             let m = document.getElementById('peya-editor');
             if (!m) {
@@ -41895,28 +42008,30 @@ RESULTADOS:
             }
             const keepScroll = m.firstElementChild ? m.firstElementChild.scrollTop : 0;
             const e = editing;
-            const prods = activeProducts().slice().sort((a, b) => String(a.name).localeCompare(String(b.name), 'es'));
-            const preps = prods.filter(p => p.isComposite);
-            const arts = prods.filter(p => !p.isComposite);
-            const prodLabel = p => esc(p.name) + (p.isComposite ? ' (se pueden hacer ' + fmtQty(getProductStock(p)) + ')' : ' (stock ' + (isWeightProd(p) ? fmtQty(Math.round(getProductStock(p) * p.weightPerUnit)) + ' g' : fmtQty(getProductStock(p))) + ')');
-            const prodOpts = sel => '<option value="">Elegí...</option>'
-                + (preps.length ? '<optgroup label="Preparaciones (recetas)">' + preps.map(p => `<option value="${esc(p.id)}" ${p.id === sel ? 'selected' : ''}>${prodLabel(p)}</option>`).join('') + '</optgroup>' : '')
-                + '<optgroup label="Artículos">' + arts.map(p => `<option value="${esc(p.id)}" ${p.id === sel ? 'selected' : ''}>${prodLabel(p)}</option>`).join('') + '</optgroup>';
-            const promos = (appState.promotions || []).filter(p => p && p.name && promoRecipe(p).length);
-            const fillOpts = '<option value="">Cargar desde un artículo, preparación o combo del local...</option>'
-                + (promos.length ? '<optgroup label="Combos y promos del local">' + promos.map(p => `<option value="promo:${esc(p.id)}">${esc(p.name)}${promoPrice(p) ? ' · $' + formatMoney(promoPrice(p)) : ''}</option>`).join('') + '</optgroup>' : '')
-                + (preps.length ? '<optgroup label="Preparaciones">' + preps.map(p => `<option value="product:${esc(p.id)}">${esc(p.name)} · $${formatMoney(p.salePrice || 0)}</option>`).join('') + '</optgroup>' : '')
-                + '<optgroup label="Artículos">' + arts.map(p => `<option value="product:${esc(p.id)}">${esc(p.name)} · $${formatMoney(p.salePrice || 0)}</option>`).join('') + '</optgroup>';
             // Cantidad: en gramos si el artículo va por peso
             const qtyInput = (kind, i, j, r) => {
                 const p = productById(r.productId);
                 if (isWeightProd(p)) return `<input type="number" min="0" step="any" value="${esc(Math.round((parseFloat(r.qty) || 0) * p.weightPerUnit * 100) / 100)}" onchange="peyaUI.editSet('${kind}',${i},${j},'grams',this.value)" class="border rounded-lg px-2 py-1 w-20"> g`;
                 return `<input type="number" min="0" step="any" value="${esc(r.qty)}" onchange="peyaUI.editSet('${kind}',${i},${j},'qty',this.value)" class="border rounded-lg px-2 py-1 w-20">`;
             };
-            const recipeRows = (kind, list, i) => list.map((r, j) => `<div class="flex gap-2 items-center flex-wrap">
-                    <select onchange="peyaUI.editSet('${kind}',${i},${j},'productId',this.value)" class="border rounded-lg px-2 py-1 flex-1 min-w-[200px] text-sm">${prodOpts(r.productId)}</select>
+            const recipeRows = (kind, list, i, hint) => list.map((r, j) => {
+                const p = r.productId ? productById(r.productId) : null;
+                if (!p) return `<div class="border border-purple-200 rounded-xl p-2 bg-purple-50/40 space-y-1">
+                    <div class="flex gap-2 items-center">
+                        <input type="text" autocomplete="off" data-peya-pick="1" placeholder="🔎 Buscá ${kind === 'recipe' ? 'el artículo, la preparación o el combo' : 'el artículo o la preparación'}…"
+                            oninput="peyaUI.pickSearch('${kind}',${i},${j},this.value)" onkeydown="peyaUI.pickEnter(event,'${kind}',${i},${j})"
+                            class="border rounded-lg px-3 py-2 flex-1 text-sm bg-white">
+                        ${list.length > 1 || kind !== 'recipe' ? `<button onclick="peyaUI.editSet('${kind}-del',${i},${j})" class="text-red-500 text-sm" title="Quitar">✕</button>` : ''}
+                    </div>
+                    <div id="peya-pick-${kind}-${i}-${j}" data-hint="${esc(hint || '')}" class="space-y-0.5 max-h-64 overflow-y-auto">${pickResultsHtml(kind, i, j, '', hint)}</div></div>`;
+                const w = isWeightProd(p), st = getProductStock(p);
+                return `<div class="flex gap-2 items-center flex-wrap border rounded-xl px-2 py-1.5 bg-white">
+                    <span class="text-[10px] px-1.5 py-0.5 rounded ${p.isComposite ? 'bg-amber-100 text-amber-800' : 'bg-gray-100 text-gray-600'}">${p.isComposite ? 'Preparación' : 'Artículo'}</span>
+                    <span class="flex-1 min-w-[160px] text-sm font-semibold">${esc(p.name)} <span class="font-normal text-xs ${st > 0 ? 'text-gray-500' : 'text-red-600'}">(${p.isComposite ? 'se pueden hacer ' + fmtQty(st) : 'stock ' + (w ? fmtQty(Math.round(st * p.weightPerUnit)) + ' g' : fmtQty(st))})</span></span>
                     <span class="text-sm text-gray-600">usa</span> ${qtyInput(kind, i, j, r)}
-                    <button onclick="peyaUI.editSet('${kind}-del',${i},${j})" class="text-red-500 text-sm" title="Quitar">✕</button></div>`).join('');
+                    <button onclick="peyaUI.editSet('${kind}',${i},${j},'productId','')" class="text-xs text-purple-700 underline">cambiar</button>
+                    <button onclick="peyaUI.editSet('${kind}-del',${i},${j})" class="text-red-500 text-sm" title="Quitar">✕</button></div>`;
+            }).join('');
 
             // Ingredientes que descuenta (preparaciones abiertas) y reservas
             const exp = expand(cleanRecipe(e.recipe));
@@ -41941,7 +42056,7 @@ RESULTADOS:
                         <label class="text-sm">+$ <input type="number" min="0" step="any" value="${esc(o.extra || 0)}" onchange="peyaUI.editSet('opt',${i},0,'extra',this.value)" class="border rounded-lg px-2 py-1 w-24"></label>
                         <button onclick="peyaUI.editSet('opt-del',${i},0)" class="text-red-500 text-sm">Quitar opción</button>
                     </div>
-                    ${recipeRows('optrec', o.recipe || [], i)}
+                    ${recipeRows('optrec', o.recipe || [], i, o.name || o.group || '')}
                     <button onclick="peyaUI.editSet('optrec-add',${i},0)" class="text-xs text-purple-700">+ qué descuenta esta opción</button>
                 </div>`).join('');
 
@@ -41977,9 +42092,9 @@ RESULTADOS:
 
                 <section class="space-y-2">
                     <h4 class="font-bold text-gray-800">1. Qué es en Kiosco Pro</h4>
-                    <select onchange="peyaUI.fillFrom(this.value)" class="border rounded-lg px-2 py-2 w-full text-sm bg-purple-50">${fillOpts}</select>
-                    <p class="text-xs text-gray-500">O armalo a mano: artículos y preparaciones (una preparación descuenta sus ingredientes). Por cada unidad vendida en PedidosYa:</p>
-                    ${recipeRows('recipe', e.recipe, 0)}
+                    <p class="text-xs text-gray-500">Qué se lleva el cliente por cada unidad vendida en PedidosYa: un artículo, una preparación (descuenta sus ingredientes) o un combo del local. Si lleva varias cosas, agregá una por renglón.</p>
+                    ${e.source && e.source.type === 'promo' && promoById(e.source.id) ? `<div class="text-xs text-pink-700">🎁 Cargado desde el combo "${esc(promoById(e.source.id).name)}"</div>` : ''}
+                    ${recipeRows('recipe', e.recipe, 0, e.name)}
                     <button onclick="peyaUI.editSet('recipe-add',0,0)" class="text-sm text-purple-700">+ Agregar artículo o preparación</button>
                 </section>
 
@@ -42033,6 +42148,8 @@ RESULTADOS:
                     <button onclick="peyaUI.saveEditor()" class="px-4 py-2 rounded-xl bg-purple-600 text-white font-semibold">Guardar enlace</button></div>
             </div>`;
             if (keepScroll && m.firstElementChild) m.firstElementChild.scrollTop = keepScroll;
+            // Al agregar o cambiar un renglón, el cursor queda en su buscador
+            if (e._focusPick) { e._focusPick = false; const inp = Array.from(m.querySelectorAll('[data-peya-pick]')).pop(); if (inp) inp.focus(); }
         }
         function editSet(kind, i, j, field, value) {
             const e = editing;
@@ -42043,14 +42160,14 @@ RESULTADOS:
                 else if (f === 'qty') r.qty = v;
                 else if (f === 'productId') { r.productId = v; const p = productById(v); if (isWeightProd(p) && !(parseFloat(r.qty) > 0 && r.qty < 1)) r.qty = 100 / p.weightPerUnit; }
             };
-            if (kind === 'recipe') { setQty(e.recipe[j], field, value); e.source = null; }
-            else if (kind === 'recipe-add') e.recipe.push({ productId: '', qty: 1 });
+            if (kind === 'recipe') { setQty(e.recipe[j], field, value); e.source = null; if (field === 'productId' && !value) e._focusPick = true; }
+            else if (kind === 'recipe-add') { e.recipe.push({ productId: '', qty: 1 }); e._focusPick = true; }
             else if (kind === 'recipe-del') { e.recipe.splice(j, 1); e.source = null; }
             else if (kind === 'opt') e.options[i][field] = value;
             else if (kind === 'opt-add') e.options.push({ id: 'OPT-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), group: '', name: '', extra: 0, recipe: [] });
             else if (kind === 'opt-del') e.options.splice(i, 1);
-            else if (kind === 'optrec') setQty(e.options[i].recipe[j], field, value);
-            else if (kind === 'optrec-add') (e.options[i].recipe = e.options[i].recipe || []).push({ productId: '', qty: 1 });
+            else if (kind === 'optrec') { setQty(e.options[i].recipe[j], field, value); if (field === 'productId' && !value) e._focusPick = true; }
+            else if (kind === 'optrec-add') { (e.options[i].recipe = e.options[i].recipe || []).push({ productId: '', qty: 1 }); e._focusPick = true; }
             else if (kind === 'optrec-del') e.options[i].recipe.splice(j, 1);
             else if (kind === 'promo') e.promo[field] = value;
             else if (kind === 'reserve') e._reserves[field] = value;
@@ -42178,11 +42295,11 @@ RESULTADOS:
 
         window.peyaUI = {
             tab(k) { tab = k; render(); },
-            prefillOrder, markOrderReady, reprintOrder, dismissUiAlert, cancelPeyaOrder, hidePeyaOrder, markPayout, undoPayout, setPayoutWeekday, setCashPaid,
+            prefillOrder, markOrderReady, reprintOrder, dismissUiAlert, openPeyaLogin, cancelPeyaOrder, hidePeyaOrder, markPayout, undoPayout, setPayoutWeekday, setCashPaid,
             setAuto, setMode, toggle: toggleListing, cancelPending,
             edit: openEditor, closeEditor, saveEditor,
             addManual, submitOrder, voidOrder, orderLine, orderForm: setOrderForm,
-            editSet, fillFrom, requestPrice: (id) => requestPrice(id), cancelPrice, updateAllPrices, setPriceSetting,
+            editSet, fillFrom, pickSearch, pickEnter, pickChoose, requestPrice: (id) => requestPrice(id), cancelPrice, updateAllPrices, setPriceSetting,
             photoPicker, closePhotoPicker, choosePhoto, choosePhotoUrl, cancelPhoto,
             draftPhotos, draftChoose, draftChooseUrl, draftOwnPhoto, draftSet, loadFolderPhotos, folderReview, folderAssign, folderApply, draftFolderChoose, publishDraft, publishAll, pubCat(c) { pubCat = c; render(); },
             fetchPortal() {

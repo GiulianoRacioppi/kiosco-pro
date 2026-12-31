@@ -95,7 +95,12 @@
     const photoUrl = /^https:\/\//.test(src) && src.length < 500 ? src : null;
     // Descripción: la primera línea que no es nombre, precio, estado ni botón
     const description = lines.find(l => l !== name && !PRICE.test(l) && !STATE_WORDS.test(l) && !/^(ver opciones|sin opcionales|precio original|\d+% off)$/i.test(l)) || '';
-    return { li, box, name, price, active: !!box.checked, photo, photoUrl, description: description.slice(0, 200) };
+    // Promoción vigente: la etiqueta '8% OFF' al lado del precio (con promo, PedidosYa no deja cambiar el precio)
+    const promoM = (lines.find(l => /\d\s*%\s*off/i.test(l)) || clean(li.innerText || '')).match(/(\d+(?:[.,]\d+)?)\s*%\s*off/i);
+    const promoPct = promoM ? parseFloat(promoM[1].replace(',', '.')) || null : null;
+    // 'Cambios en revisión': PedidosYa guardó un cambio y lo está revisando (unos minutos); mientras, la lista puede mostrar el precio viejo
+    const inReview = /en revisi[oó]n/i.test(clean(li.innerText || li.textContent || ''));
+    return { li, box, name, price, active: !!box.checked, photo, photoUrl, description: description.slice(0, 200), promoPct, inReview };
   }
 
   // ---------- Categorías (dos diseños) ----------
@@ -248,7 +253,7 @@
         if (!p.name) { warnings.push('Un producto sin nombre en "' + cat.name + '"'); partial = true; continue; }
         if (names.has(p.name)) { warnings.push('"' + p.name + '" aparece dos veces en "' + cat.name + '"'); continue; }
         names.add(p.name);
-        items.push({ category: cat.name, name: p.name, price: p.price, active: p.active, photo: p.photo, photoUrl: p.photoUrl, description: p.description });
+        items.push({ category: cat.name, name: p.name, price: p.price, active: p.active, photo: p.photo, photoUrl: p.photoUrl, description: p.description, promoPct: p.promoPct || null, inReview: !!p.inReview });
       }
       if (cat.count != null && names.size !== cat.count) warnings.push('"' + cat.name + '": el portal dice ' + cat.count + ' productos y leí ' + names.size);
     }
@@ -269,7 +274,7 @@
     const found = prods.filter(p => p.name === clean(name));
     if (!found.length) return { ok: false, error: 'No encontré "' + name + '" dentro de "' + category + '"' };
     if (found.length > 1) return { ok: false, error: '"' + name + '" aparece más de una vez en "' + category + '"' };
-    return { ok: true, active: found[0].active, price: found[0].price, photo: found[0].photo, photoUrl: found[0].photoUrl, layout, _item: found[0] };
+    return { ok: true, active: found[0].active, price: found[0].price, photo: found[0].photo, photoUrl: found[0].photoUrl, promoPct: found[0].promoPct || null, inReview: !!found[0].inReview, layout, _item: found[0] };
   }
 
   // ---------- ETAPA 4: cambiar UN producto (solo el interruptor y su ventana) ----------
@@ -317,7 +322,7 @@
   async function dismissNags() {
     let n = 0;
     for (let i = 0; i < 3; i++) {
-      const btn = innermost(deepAll('button, [role=button]').filter(b => visible(b) && NAG_BTN.test(clean(textLines(b, true).join(' ')))))
+      const btn = innermost(deepAll('button, [role=button]').filter(b => visible(b) && (NAG_BTN.test(clean(textLines(b, true).join(' '))) || b.getAttribute('data-testid') === 'drawer-not-now-btn')))
         .find(b => {
           if (b.closest('li') && deepOne('input[type=checkbox]', b.closest('li'))) return false;
           const dlg = dialogs().find(d => d.contains(b));
@@ -416,7 +421,15 @@
       t.click();
       const got = await waitFor(() => (dialogs().length > before ? dialogs()[0] : null) || (location.href !== url0 ? document.body : null) ||
         (priceInputs(it.li, it.price).length ? it.li : null), 6000);
-      if (got) return { root: got, url0 };
+      if (got) {
+        if (got === it.li || got === document.body) return { root: got, url0 };
+        // Encima de 'Editar producto' suele abrirse el cartel '¡Mejora tus precios!' (subir la carta del local): se saltea con 'No ahora'
+        await sleep(700);
+        await dismissNags();
+        const ds = dialogs();
+        const mine = ds.find(d => priceInputs(d, it.price).length) || ds.find(d => clean(textLines(d, true).join(' ')).includes(clean(it.name))) || (got.isConnected ? got : ds[0]);
+        return { root: mine || got, url0 };
+      }
     }
     return { root: null, url0 };
   }
@@ -451,6 +464,8 @@
     const it = r._item;
     if (it.price == null) return { ok: false, error: 'No pude leer el precio actual de "' + name + '" en la lista' };
     if (Math.abs(it.price - price) < 0.5) return { ok: true, already: true };
+    if (it.inReview) return { ok: false, inReview: true, error: 'PedidosYa todavía está revisando el último cambio de "' + name + '" (Cambios en revisión): no toco nada hasta que lo publique.' };
+    if (it.promoPct) return { ok: false, promoPct: it.promoPct, error: 'PedidosYa no deja cambiar el precio de "' + name + '" porque tiene una promoción vigente (' + it.promoPct + '% OFF). Sacá la promo en el portal o esperá a que termine, y volvé a mandar el precio.' };
     const { root, url0 } = await openEditorFor(it);
     if (!root) return { ok: false, error: 'No se abrió la edición de "' + name + '" (probé con el precio, un botón Editar y el nombre). Usá "Diagnóstico de precio" y mandáselo a Claude.' };
     await sleep(800);
@@ -458,6 +473,10 @@
     // Si se abrió una página o ventana, tiene que mostrar el nombre del producto
     if (root !== it.li && !clean(textLines(root, true).join(' ')).includes(clean(name)) && !Array.from(deepAll('input', root)).some(i => clean(i.value) === clean(name))) {
       return fail('La edición que se abrió no muestra "' + name + '".');
+    }
+    // Con una promoción vigente (el '% OFF' de la lista) PedidosYa no deja tocar el precio: lo dice en la ventana
+    if (/no es posible editar[^.]*precio[^.]*promoci[oó]n/i.test(clean(textLines(root, true).join(' ')))) {
+      return fail('PedidosYa no deja cambiar el precio de "' + name + '" porque tiene una promoción vigente (el "% OFF"). Sacá la promo en el portal o esperá a que termine, y volvé a mandar el precio.');
     }
     const inputs = priceInputs(root, it.price);
     if (inputs.length !== 1) return fail(inputs.length ? 'Hay ' + inputs.length + ' campos con el precio actual ($' + it.price + '): no sé cuál es.' : 'No encontré un campo con el precio actual ($' + it.price + ').');
@@ -484,6 +503,7 @@
         : 'Toqué Confirmar pero la edición de "' + name + '" no se cerró (¿pide algún dato obligatorio?). Revisalo en el portal. No quedó guardado.' };
     }
     await sleep(1500);
+    await dismissNags();
     if (location.href !== url0) { history.back(); await sleep(1500); }
     return { ok: true, clicked: true };
   }
@@ -746,6 +766,40 @@
   }
   new MutationObserver(() => { clearTimeout(recordTick.t); recordTick.t = setTimeout(recordTick, 500); })
     .observe(document.documentElement, { subtree: true, childList: true });
+
+  // ---------- Cartel '¡Mejora tus precios!' (subir la carta del local): se saltea SIEMPRE con 'No ahora' ----------
+  // Aparece solo (al entrar a Menú o al abrir un producto). Se reconoce por su botón 'No ahora'
+  // (data-testid=drawer-not-now-btn) dentro de un panel que habla de la carta / el markup. Nunca toca 'Carga el nuevo menú'.
+  function realClick(el) {
+    const r = el.getBoundingClientRect();
+    const o = { bubbles: true, cancelable: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, button: 0 };
+    try { el.dispatchEvent(new PointerEvent('pointerdown', o)); } catch (_) {}
+    el.dispatchEvent(new MouseEvent('mousedown', o));
+    try { el.dispatchEvent(new PointerEvent('pointerup', o)); } catch (_) {}
+    el.dispatchEvent(new MouseEvent('mouseup', o));
+    el.click();
+  }
+  let cartaSkips = 0, cartaLast = 0;
+  function skipCartaNag() {
+    const btns = deepAll('button, [role=button]').filter(b => visible(b) &&
+      (b.getAttribute('data-testid') === 'drawer-not-now-btn' || /^no ahora$/i.test(clean(b.innerText || b.textContent))));
+    for (const b of btns) {
+      const panel = b.closest('.MuiDrawer-root, .MuiModal-root, [role=presentation], [role=dialog]') || b.parentElement && b.parentElement.parentElement;
+      const t = clean((panel && (panel.innerText || panel.textContent)) || '');
+      if (!/mejora tus precios|men[uú] f[ií]sico|markup|mismo precio que en el local/i.test(t)) continue;
+      if (/carga el nuevo men[uú]/i.test(clean(b.innerText || ''))) continue;      // por las dudas: ese NUNCA
+      if (Date.now() - cartaLast < 1500) return;                                    // no apretar dos veces seguidas
+      cartaLast = Date.now();
+      realClick(b);
+      cartaSkips++;
+      try { chrome.runtime.sendMessage({ type: 'progress', text: 'Salteé el cartel "¡Mejora tus precios!" (No ahora).' }); } catch (_) {}
+      return;
+    }
+  }
+  new MutationObserver(() => { clearTimeout(skipCartaNag.t); skipCartaNag.t = setTimeout(skipCartaNag, 400); })
+    .observe(document.documentElement, { subtree: true, childList: true });
+  setInterval(skipCartaNag, 2000);
+  skipCartaNag();
 
   chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
     if (msg.type === 'diag') { reply({ text: diag() }); return; }

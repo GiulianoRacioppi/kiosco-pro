@@ -318,11 +318,22 @@ async function onPriceResult(r) {
     return;
   }
   const f = { [P + 'pricePending']: null, [P + 'priceSimulated']: null };
+  // 'Cambios en revisión': PedidosYa lo guardó (o lo está revisando) y lo publica en unos minutos. No es un error:
+  // queda anotado y la página se fija sola de nuevo cada 3 minutos (checkPriceReviews).
+  const since = (l.priceReview && l.priceReview.price === l.pricePending.price && l.priceReview.since) || Date.now();
+  if (r.review) f[P + 'priceReview'] = { since, at: Date.now(), price: l.pricePending.price };
+  else f[P + 'priceReview'] = null;
   if (r.ok) { f[P + 'price'] = r.price; f[P + 'priceError'] = null; f[P + 'priceErrorFor'] = null; }
-  else { f[P + 'priceError'] = r.detail || 'El portal no confirmó el precio'; f[P + 'priceErrorFor'] = l.pricePending.price; }
+  else if (r.review) { f[P + 'priceError'] = null; f[P + 'priceErrorFor'] = null; }
+  else {
+    f[P + 'priceError'] = r.detail || 'El portal no confirmó el precio'; f[P + 'priceErrorFor'] = l.pricePending.price;
+    // Con promoción vigente PedidosYa no deja cambiar el precio: se anota para que Kiosco Pro no lo vuelva a mandar
+    const pm = String(r.detail || '').match(/promoción vigente(?: \((\d+(?:[.,]\d+)?)% OFF\))?/i);
+    if (pm) f[P + 'portalPromoPct'] = pm[1] ? parseFloat(pm[1].replace(',', '.')) : (l.portalPromoPct || true);
+  }
   await update(f);
-  await addEvent({ type: 'price', listingId: l.id, name: l.name, category: l.category, by: l.pricePending.by, result: r.ok ? 'ok' : 'error', detail: r.detail || '' });
-  if (!r.ok) showAlert('No se pudo cambiar el precio de "' + l.name + '": ' + (r.detail || ''));
+  await addEvent({ type: 'price', listingId: l.id, name: l.name, category: l.category, by: l.pricePending.by, result: r.ok ? 'ok' : r.review ? 'revisión' : 'error', detail: r.detail || '' });
+  if (!r.ok && !r.review) showAlert('No se pudo cambiar el precio de "' + l.name + '": ' + (r.detail || ''));
 }
 
 // Resultado de subir una foto. Si falla, no se reintenta solo.
@@ -355,13 +366,16 @@ async function onCatalog(items, warnings, partial) {
     const state = it.active === true ? 'active' : it.active === false ? 'paused' : null;
     if (!l) {
       added++;
-      fields['listings.' + id] = { id, category: it.category, name: it.name, price: parseFloat(it.price) || 0, photo: it.photo === undefined ? null : it.photo, photoUrl: it.photoUrl || null, description: it.description || '', linked: false, recipe: [], auto: true,
+      fields['listings.' + id] = { id, category: it.category, name: it.name, price: parseFloat(it.price) || 0, photo: it.photo === undefined ? null : it.photo, photoUrl: it.photoUrl || null, description: it.description || '', portalPromoPct: it.promoPct || null, linked: false, recipe: [], auto: true,
         confirmed: state, pausedBy: null, pending: null, error: null, missing: false, createdAt: Date.now() };
     } else {
-      fields['listings.' + id + '.price'] = parseFloat(it.price) || l.price || 0;
+      // En revisión la lista muestra el precio viejo: se deja el que mandamos hasta que PedidosYa lo publique
+      if (!(it.inReview && l.priceReview)) fields['listings.' + id + '.price'] = parseFloat(it.price) || l.price || 0;
+      if (!it.inReview && l.priceReview) fields['listings.' + id + '.priceReview'] = null;
       fields['listings.' + id + '.missing'] = false;
       if (it.photo === true || it.photo === false) fields['listings.' + id + '.photo'] = it.photo;
       fields['listings.' + id + '.photoUrl'] = it.photoUrl || null;
+      fields['listings.' + id + '.portalPromoPct'] = it.promoPct || null;   // '8% OFF' vigente en el portal
       if (it.description) fields['listings.' + id + '.description'] = it.description;
       if (!l.pending && state) {
         fields['listings.' + id + '.confirmed'] = state;
@@ -648,6 +662,24 @@ function sendReadyRequests() {
   }
 }
 setInterval(sendReadyRequests, 10000);
+// Precios 'en revisión' en PedidosYa: cada 3 minutos se vuelve a mandar el mismo precio; la extensión mira el portal y,
+// si ya lo publicó, dice 'ya estaba' sin tocar nada. Después de una hora se deja de mirar y se avisa.
+async function checkPriceReviews() {
+  if (!cfg || !cfg.listings) return;
+  const now = Date.now(), f = {};
+  for (const l of Object.values(cfg.listings)) {
+    const rv = l.priceReview;
+    if (!rv || l.pricePending || !l.linked || l.missing || now - (rv.at || 0) < 3 * 60000) continue;
+    const P = 'listings.' + l.id + '.';
+    if (now - (rv.since || rv.at || now) > 60 * 60000) {
+      f[P + 'priceReview'] = null;
+      f[P + 'priceError'] = 'PedidosYa sigue revisando el precio $' + Number(rv.price).toLocaleString('es-AR') + ' hace más de una hora. Fijate en el portal.';
+      f[P + 'priceErrorFor'] = rv.price;
+    } else f[P + 'pricePending'] = { price: rv.price, by: 'revisión', at: now, from: parseFloat(l.price) || 0 };
+  }
+  if (Object.keys(f).length) await update(f);
+}
+setInterval(() => checkPriceReviews().catch(e => console.warn('checkPriceReviews', e)), 60000);
 // La extensión vio algo que no conoce: aviso acá y en Kiosco Pro, y la foto de la página queda para Claude
 async function onUiUnknown(m) {
   showAlert(m.what);

@@ -214,7 +214,8 @@
   }
 
   function sessionProblem() {
-    if (/login|signin|auth/i.test(location.pathname + location.hash) || document.querySelector('input[type=password]')) return 'La sesión del portal está cerrada: iniciá sesión de nuevo.';
+    const pw = Array.from(document.querySelectorAll('input[type=password]')).some(visible);
+    if (/login|signin|auth/i.test(location.pathname + location.hash) || pw) return 'La sesión del portal de Menú (portal-app.pedidosya.com) está cerrada en el Chrome de la extensión: entrá ahí con tu usuario (es otra sesión que la de la página de pedidos).';
     if (!/menu-management/.test(location.href)) return 'El portal no está en la página de Menú (menu-management-v2).';
     const dlg = Array.from(document.querySelectorAll('[role=dialog], [role=alertdialog], dialog[open]')).find(visible);
     if (dlg) return 'Hay una ventana abierta en el portal ("' + clean(dlg.innerText).slice(0, 60) + '"): cerrala a mano.';
